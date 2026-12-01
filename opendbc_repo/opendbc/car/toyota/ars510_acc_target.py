@@ -33,7 +33,12 @@ class RadarInterface(RadarInterfaceBase):
   def __init__(self, CP, *args, **kwargs):  # forks pass more (sunnypilot: CP_SP)
     super().__init__(CP, *args, **kwargs)
     self.rcp = CANParser(RADAR_DBC, [("ACC_TARGET_1", 50), ("ACC_TARGET_2", 50), ("ACC_TARGET_3", 50)], 1)
-    self.trigger_msg = 0x237
+    # 12/01: trigger on ACC_TARGET_3 (0x239), the last frame of the radar's 0x235 -> 0x237 -> 0x239 burst and the one that
+    # carries the cycle clock, as opendbc#3860 does since its 11/28 rebase. On 0x237 the clock was still the previous
+    # cycle's whenever 0x239 landed in a later CAN batch (~10 % of cycles on recorded drives), which held that report back
+    # to the next 50 Hz repeat (+20 ms). The lateral-distance unwrap still reads 0x237's payload.
+    self.trigger_msg = 0x239
+    self.lat_msg = 0x237
     self.updated_messages = set()
     self.cycle = 0
     self.lat_wrapped = False
@@ -42,7 +47,7 @@ class RadarInterface(RadarInterfaceBase):
     self.updated_messages.update(self.rcp.update(can_strings))
     for _, frames in can_strings:  # CANParser keeps signals, not the payload the check byte covers
       for address, dat, src in frames:
-        if address == self.trigger_msg and src == 1 and len(dat) == 8:
+        if address == self.lat_msg and src == 1 and len(dat) == 8:
           self.lat_wrapped = lat_dist_wrapped(dat)
     if self.trigger_msg not in self.updated_messages:
       return None
