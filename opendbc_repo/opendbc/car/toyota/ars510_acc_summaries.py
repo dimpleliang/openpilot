@@ -96,10 +96,16 @@ class RadarInterface(RadarInterfaceBase):
     # ident: latest 0x191 / 0x193 frame; summaries: per 0x192 / 0x194 (pair code, range, lateral, CAN time) or None;
     # hist / kf: per pair code, the last 8 (CAN time, range, lateral) and the speed filter state
     self.ident, self.summaries, self.hist, self.kf = {}, {}, {}, {}
+    # 12/01: one report per radar cycle, when 0x239 (ACC_TARGET_3, the last frame of the 0x235 -> 0x237 -> 0x239 burst,
+    # carrying the cycle clock) changes. The fixed 20 Hz sampling could fall between 0x235 and 0x237 of one cycle
+    # (0x235 alone in a CAN batch in ~11 % of bursts) and publish this cycle's speed with the last cycle's distance.
+    self.last_239 = None
+    self.snap = (None, None)
 
   def update(self, can_packets):
     self.frame += 1
     t = None
+    new_cycle = False
     for nanos, frames in can_packets:
       t = nanos * 1e-9
       for address, dat, src in frames:
@@ -111,6 +117,11 @@ class RadarInterface(RadarInterfaceBase):
         elif address == 0x237 and len(dat) == 8:  # distance, lateral (left positive); bit 10 = target present
           self.last_t, self.pos = t, ((bits(dat, 39, 13) * 0.025, (bits(dat, 27, 12) - 2000) * 0.01 + 40.96 * wrapped(0x237, dat))
                                       if bits(dat, 10, 1) else None)
+        elif address == 0x239 and len(dat) == 8:  # TIMESTAMP (32 bits from bit 26, Motorola) changes once per 60 ms cycle;
+          clock = bits(dat, 3, 32)                  # byte 0 (check byte) changes on every 50 Hz repeat
+          if clock != self.last_239:
+            # snapshot the burst as it completes: a CAN batch can already hold the next burst's 0x235 after this 0x239
+            self.last_239, new_cycle, self.snap = clock, True, (self.acc, self.pos)
         elif address == 0x190 and len(dat) >= 6 and dat[0] != 0xFF:  # cycle header: radar µs counter in bytes 2-5
           us = int.from_bytes(dat[2:6], "big")
           radar_t = us * 1e-6 if self.clock is None else self.clock[1] + ((us - self.clock[2]) % (1 << 32)) * 1e-6  # counter wraps
@@ -131,18 +142,22 @@ class RadarInterface(RadarInterfaceBase):
               self.kf[code] = kf_step(self.kf.get(code) if hist else None, self.clock[1], d)
             hist.append((t, d, y))
             self.summaries[address] = (code, d, y, t)
-    if t is None or self.frame % 5 != 0:  # card calls update at 100 Hz: report at 20 Hz
+    if t is None:
+      return None
+    stale = self.last_t is None or t - self.last_t > STALE_S or self.fault >= 2
+    if not new_cycle and not (stale and self.frame % 5 == 0):  # no new cycle: nothing, except the 20 Hz unavailable report
       return None
     ret = RadarData()
-    if self.last_t is None or t - self.last_t > STALE_S or self.fault >= 2:
+    if stale:
       ret.errors.radarUnavailableTemporary = self.last_t is not None or self.fault >= 2
       return ret
     points = []
-    if self.acc is not None and self.pos is not None:
-      points.append(point(self.acc[0], *self.pos, *self.acc[1:]))
+    acc, pos = self.snap if new_cycle else (self.acc, self.pos)
+    if acc is not None and pos is not None:
+      points.append(point(acc[0], *pos, *acc[1:]))
     for code, d, y, ts in filter(None, self.summaries.values()):
       hist = self.hist[code]
-      is_acc = self.pos is not None and abs(d - self.pos[0]) < SAME_D_M and abs(y - self.pos[1]) < SAME_Y_M
+      is_acc = pos is not None and abs(d - pos[0]) < SAME_D_M and abs(y - pos[1]) < SAME_Y_M
       settled = len(hist) == SLOPE_N and hist[-1][0] - hist[0][0] < SLOPE_SPAN_S and code in self.kf
       if t - ts < STALE_S and d <= FAR_M and not is_acc and settled:
         points.append(point(SUMMARY_ID + code, d, y, self.kf[code][1], yv=slope(hist, 2)))
