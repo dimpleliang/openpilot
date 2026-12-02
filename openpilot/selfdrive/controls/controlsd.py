@@ -13,6 +13,7 @@ from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
+from openpilot.selfdrive.controls.lib.ars510_pre_unload import PreUnload, predicted_unwind_deg
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, ramp_lat_accel, RAMP_LAT_ACCEL_OFF_FILE
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
@@ -72,6 +73,11 @@ class Controls(ControlsExt):
       self.LaC = LatControlTorque(self.CP, self.CP_SP, self.CI, DT_CTRL)
 
     self.LaC = ControlsExt.initialize_lateral_control(self, self.LaC, self.CI, DT_CTRL)
+
+    # dimpleliang/ars510: pre-unload for curve exits (Toyota LTA angle control only), see lib/ars510_pre_unload.py
+    lta_angle = self.CP.brand == 'toyota' and self.CP.steerControlType == car.CarParams.SteerControlType.angle
+    self.pre_unload = PreUnload() if lta_angle else None
+    self.pre_unload_deg = 0.0  # steering the model's plan takes off in the next 0.6 s, refreshed with each modelV2
 
   def update(self):
     self.sm.update(15)
@@ -133,6 +139,8 @@ class Controls(ControlsExt):
 
     if not CC.latActive:
       self.LaC.reset()
+      if self.pre_unload is not None:
+        self.pre_unload.reset()
     if not CC.longActive:
       self.LoC.reset()
 
@@ -172,6 +180,18 @@ class Controls(ControlsExt):
       actuators.curvature = float(lateral_output)
     else:
       actuators.steeringAngleDeg = float(lateral_output)
+      # dimpleliang/ars510: pre-unload. Just before the plan unwinds, command a point 2 deg inside the wheel angle for
+      # at most 0.35 s so the EPS starts taking its holding torque off early and the wheel can follow the unwind
+      # without the usual ~0.4 s wait. lac_log keeps the planner's angle; actuators carry what is sent.
+      if self.pre_unload is not None:
+        if self.sm.updated['modelV2']:
+          deg_per_curv = abs(math.degrees(self.VM.get_steer_from_curvature(1.0, max(CS.vEgo, 1.0), 0.0)))
+          self.pre_unload_deg = predicted_unwind_deg(list(model_v2.orientationRate.t), list(model_v2.orientationRate.z),
+                                                     CS.vEgo, deg_per_curv)
+        plan_ok = self.sm.alive['modelV2'] and self.sm.valid['modelV2'] and not self.sm.valid['lateralManeuverPlan']
+        actuators.steeringAngleDeg = float(self.pre_unload.update(CC.latActive, CS.vEgo, CS.steeringAngleDeg, CS.steeringRateDeg,
+                                                                  CS.steeringTorque, actuators.steeringAngleDeg,
+                                                                  self.pre_unload_deg if plan_ok else 0.0))
     # Ensure no NaNs/Infs
     for p in ACTUATOR_FIELDS:
       attr = getattr(actuators, p)
