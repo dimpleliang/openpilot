@@ -16,11 +16,19 @@
 # by >= MIN_UNWIND_DEG within PLAN_HORIZON s while the wheel is holding in a curve, command a point INWARD_DEG inside
 # the angle the wheel had at that moment (latched, so it cannot chase the wheel) for at most MAX_ON_FRAMES. Turn-in,
 # straights and the size of the planner's command are untouched; the car controller's rate limits and the panda
-# checks apply as before. Off with PRE_UNLOAD_OFF_FILE (read at start).
+# checks apply as before.
+#
+# 12/03: OFF BY DEFAULT. First drive with it (5feb82f, 5.6 h steering, 291 activations): the EPS torque did fall
+# (median 427 in activations >= 0.25 s, wheel moving 0.3 deg), but the wait at the start of an unwind was not shorter
+# (0.27 s with pre-unload, n 10, against 0.18 s without, n 12), and in 40 activations the plan did not unwind and the
+# wheel came in ~1.3 deg (max 3.3). The natural experiment above most likely had cause and effect reversed (the
+# command already sitting inside the wheel angle was the unwind beginning). Kept for analysis only: runs only when
+# PRE_UNLOAD_ON_FILE exists and PRE_UNLOAD_OFF_FILE does not (both read at start).
 import os
 import numpy as np
 
 PRE_UNLOAD_OFF_FILE = '/data/ars510_no_pre_unload'
+PRE_UNLOAD_ON_FILE = '/data/ars510_pre_unload'
 
 PLAN_NOW_T = 0.3         # s, plan time whose curvature matches the command being sent now (corr 0.996 in logs)
 PLAN_HORIZON = 0.6       # s, look this much further for the coming unwind
@@ -58,7 +66,7 @@ def predicted_unwind_deg(plan_t, plan_yaw_rate, v_ego: float, deg_per_curv: floa
 
 class PreUnload:
   def __init__(self):
-    self.enabled = not os.path.exists(PRE_UNLOAD_OFF_FILE)
+    self.enabled = os.path.exists(PRE_UNLOAD_ON_FILE) and not os.path.exists(PRE_UNLOAD_OFF_FILE)
     self.reset()
 
   def reset(self):

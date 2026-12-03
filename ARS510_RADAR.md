@@ -1232,3 +1232,22 @@ LTA 角度指令；panda 安全檢查、轉向速率表都沒動。關閉：`tou
   是規劃角度，`carControl.actuators.steeringAngleDeg` 是送出的角度，兩者不同處就是預先卸扭力。
 - 分析腳本：`tools/ars510/mac/analysis/unwind/`（extract／extract_plan 取資料、fit EPS 扭力特性、dead 等待時間、
   natexp 天然實驗、predict 規劃預測力、replay_pu 用實際程式重播）。測試：`selfdrive/controls/tests/test_ars510_pre_unload.py`。
+
+### 12/03 更新：預先卸扭力改為預設關閉
+
+第一趟實車（5feb82f，12/02 23:03–12/03 06:22，490 km、轉向啟用 5.6 小時、啟動 291 次）：扭力確實先降（啟動 ≥0.25 s 的
+119 次中位數降 427、方向盤只動 0.3°），但回正開始後的等待沒有縮短（有預先卸扭力 0.27 s、10 次；沒有 0.18 s、12 次），
+另有 40 次啟動後規劃沒有回正、方向盤被帶回約 1.3°（最多 3.3°）。上面的「天然實驗」很可能因果顛倒（指令先在內側本身就是
+回正開始）。現在只有 `/data/ars510_pre_unload` 存在、且 `/data/ars510_no_pre_unload` 不存在時才啟動；車上已建立關閉檔。
+程式留著供分析，回正慢的問題尚未解決。腳本：`tools/ars510/mac/analysis/trip1203/pu_eff.py`。
+
+## 儀表板前車圖示防抖（12/03）
+
+駕駛回報：儀表板一直跳出駕駛輔助畫面。`hudControl.leadVisible`（= longitudinalPlan.hasLead）在 Toyota 變成 ACC_CONTROL 的
+MINI_CAR；12/02 夜間高速每分鐘亮起 20 次（以前白天 0.6 次）。閃爍來自 100–120 m、只有鏡頭看到、模型機率在 0.5 門檻上下
+的前車，每次消失 0.1–0.5 s。距離鍵訊號整趟只送 2 次，不是原因。「MINI_CAR 亮起會讓儀表板跳畫面」是由頻率與照片推斷。
+
+- **做法**：`lib/ars510_lead_icon.py`，只過濾送給儀表板的旗標：連續有前車 1 s 才亮、消失 3 s 才熄。規劃、radard、
+  縱向控制仍用原始前車。關閉：`touch /data/ars510_no_lead_icon_debounce`。
+- **重播**（實際程式）：夜間三段每分鐘亮起 4.5／2.8／3.3 次 → 0.41／0.27／0.57 次；白天 11/26 那趟 0.6 → 0.06。
+  圖示顯示但當下沒有原始前車的時間佔定速時間 2–3%。12 m/s 以下原本就固定送有前車，不受影響。

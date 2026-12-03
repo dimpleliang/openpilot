@@ -106,8 +106,10 @@ class TestPreUnload:
       out = p.update(True, rng.uniform(0, 25), meas, rng.uniform(-8, 8), rng.uniform(-200, 200), cmd, rng.uniform(-2, 8))
       assert abs(out - cmd) <= pu.INWARD_DEG + pu.TURN_IN_END_DEG + 1e-9
 
-  def test_off_file(self, monkeypatch):
-    monkeypatch.setattr(pu.os.path, 'exists', lambda f: f == pu.PRE_UNLOAD_OFF_FILE)
-    p = PreUnload()
-    assert not p.enabled
-    assert hold(p, 3) == [-30.2] * 3
+  def test_off_by_default_and_files(self, monkeypatch):
+    # 12/03: opt-in. Nothing present -> off; on file -> on; off file wins
+    for files, enabled in ((set(), False), ({pu.PRE_UNLOAD_ON_FILE}, True), ({pu.PRE_UNLOAD_ON_FILE, pu.PRE_UNLOAD_OFF_FILE}, False)):
+      monkeypatch.setattr(pu.os.path, 'exists', lambda f, files=files: f in files)
+      p = PreUnload()
+      assert p.enabled == enabled
+      assert hold(p, 3) == ([-28.] * 3 if enabled else [-30.2] * 3)

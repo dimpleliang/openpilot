@@ -13,6 +13,7 @@ from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
+from openpilot.selfdrive.controls.lib.ars510_lead_icon import LeadIconDebounce
 from openpilot.selfdrive.controls.lib.ars510_pre_unload import PreUnload, predicted_unwind_deg
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, ramp_lat_accel, RAMP_LAT_ACCEL_OFF_FILE
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
@@ -77,6 +78,7 @@ class Controls(ControlsExt):
     # dimpleliang/ars510: pre-unload for curve exits (Toyota LTA angle control only), see lib/ars510_pre_unload.py
     lta_angle = self.CP.brand == 'toyota' and self.CP.steerControlType == car.CarParams.SteerControlType.angle
     self.pre_unload = PreUnload() if lta_angle else None
+    self.lead_icon = LeadIconDebounce()  # dimpleliang/ars510: steady lead flag for the cluster, see lib/ars510_lead_icon.py
     self.pre_unload_deg = 0.0  # steering the model's plan takes off in the next 0.6 s, refreshed with each modelV2
 
   def update(self):
@@ -222,7 +224,9 @@ class Controls(ControlsExt):
     hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
     hudControl.speedVisible = CC.enabled
     hudControl.lanesVisible = CC.enabled
-    hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
+    # dimpleliang/ars510: debounced (on after 1 s, off after 3 s) so a far vision-only lead flickering at the
+    # probability threshold does not make the cluster pop up its driving-assist view over and over
+    hudControl.leadVisible = self.lead_icon.update(self.sm['longitudinalPlan'].hasLead)
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
 
