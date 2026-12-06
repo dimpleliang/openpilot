@@ -79,6 +79,7 @@ class Controls(ControlsExt):
     lta_angle = self.CP.brand == 'toyota' and self.CP.steerControlType == car.CarParams.SteerControlType.angle
     self.pre_unload = PreUnload() if lta_angle else None
     self.lead_icon = LeadIconDebounce()  # dimpleliang/ars510: steady lead flag for the cluster, see lib/ars510_lead_icon.py
+    self.lane_vis = [True, True]  # dimpleliang/ars510: dash lane-line flags with hysteresis, see hudControl below
     self.pre_unload_deg = 0.0  # steering the model's plan takes off in the next 0.6 s, refreshed with each modelV2
 
   def update(self):
@@ -230,8 +231,16 @@ class Controls(ControlsExt):
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
 
-    hudControl.rightLaneVisible = True
-    hudControl.leftLaneVisible = True
+    # dimpleliang/ars510: Toyota dash lane lines from what the model sees (inner lines, 0.55 on / 0.40 off) instead of
+    # always True; the follow-up dots in the car controller key off a missing line
+    if self.CP.brand == 'toyota' and len(self.sm['modelV2'].laneLineProbs) >= 3:
+      probs = self.sm["modelV2"].laneLineProbs
+      self.lane_vis[0] = probs[1] > (0.40 if self.lane_vis[0] else 0.55)
+      self.lane_vis[1] = probs[2] > (0.40 if self.lane_vis[1] else 0.55)
+      hudControl.leftLaneVisible, hudControl.rightLaneVisible = self.lane_vis
+    else:
+      hudControl.rightLaneVisible = True
+      hudControl.leftLaneVisible = True
     if self.sm.valid['driverAssistance']:
       hudControl.leftLaneDepart = self.sm['driverAssistance'].leftLaneDeparture
       hudControl.rightLaneDepart = self.sm['driverAssistance'].rightLaneDeparture

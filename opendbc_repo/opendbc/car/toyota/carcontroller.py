@@ -1,4 +1,5 @@
 import math
+import os
 import numpy as np
 from opendbc.car import Bus, make_tester_present_msg, rate_limit, structs, ACCELERATION_DUE_TO_GRAVITY, DT_CTRL
 from opendbc.car.lateral import apply_meas_steer_torque_limits, apply_std_steer_angle_limits, common_fault_avoidance
@@ -8,6 +9,9 @@ from opendbc.car.common.pid import PIDController
 from opendbc.car.secoc import add_mac, build_sync_mac
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.toyota import toyotacan
+# dimpleliang/ars510: switch off file for the dash icons (read at start), see ARS510_RADAR.md
+DASH_ICONS_OFF_FILE = '/data/ars510_no_dash_icons'
+
 from opendbc.car.toyota.values import CAR, NO_STOP_TIMER_CAR, TSS2_CAR, \
                                         CarControllerParams, ToyotaFlags
 from opendbc.can import CANPacker
@@ -69,6 +73,9 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     self.lta_cut_frames = 0  # LTA fault avoidance hold (LTA frames)
     self.lta_cut = False
     self.alert_active = False
+    # dimpleliang/ars510: dash LTA icon / lane-line highlight / follow-up dots (ds-sebastian research doc 07)
+    self.dash_icons = not os.path.exists(DASH_ICONS_OFF_FILE)
+    self.follow_up_frame = -1000  # last frame the follow-up display condition held
     self.last_standstill = False
     self.standstill_req = False
     self.permit_braking = True
@@ -374,10 +381,20 @@ class CarController(CarControllerBase, GasInterceptorCarController):
         # forcing the pcm to disengage causes a bad fault sound so play a good sound instead
         send_ui = True
 
+      # Follow-up dots on the distance bars: steering behind a lead while a lane line is weak, held 1 s (100 frames),
+      # the way the stock camera shows it. Only with the dash icons switch on.
+      follow_up = False
+      if self.dash_icons:
+        follow_up_lead = CC.latActive and hud_control.leadVisible
+        if follow_up_lead and not (hud_control.leftLaneVisible and hud_control.rightLaneVisible):
+          self.follow_up_frame = self.frame
+        follow_up = follow_up_lead and self.frame - self.follow_up_frame < 100
+
       if self.frame % 20 == 0 or send_ui:
         can_sends.append(toyotacan.create_ui_command(self.packer, steer_alert, pcm_cancel_cmd, hud_control.leftLaneVisible,
                                                      hud_control.rightLaneVisible, hud_control.leftLaneDepart,
-                                                     hud_control.rightLaneDepart, CC.latActive, CS.lkas_hud))
+                                                     hud_control.rightLaneDepart, CC.latActive, CS.lkas_hud,
+                                                     follow_up=follow_up, dash_icons=self.dash_icons))
 
       if (self.frame % 100 == 0 or send_ui) and self.CP.flags & ToyotaFlags.DISABLE_RADAR.value:
         can_sends.append(toyotacan.create_fcw_command(self.packer, fcw_alert))

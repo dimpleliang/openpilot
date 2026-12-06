@@ -1266,3 +1266,14 @@ MINI_CAR；12/02 夜間高速每分鐘亮起 20 次（以前白天 0.6 次）。
   LTA 專用的調整（速率表、接手邏輯、故障迴避、預先卸扭力）在扭力模式都不作用。
 - **驗證狀態**：Mac 上單元測試（參數切換、其他韌體不受影響、carcontroller 送出 LKA 扭力且 LTA 不請求）通過；
   panda 安全測試沒有在這個環境重跑（扭力路徑是上游原碼）；實車未驗證。EPS 若不接受，應立即出現轉向故障，刪檔重新發動即回 LTA。
+
+## Dash icons (12/06): green LTA icon, lane-line highlight, follow-up dots
+
+Source: ds-sebastian/toyota-openpilot-research doc 07 (patches 10 and 11, ported by hand because our carcontroller differs).
+
+- The camera 0x412 LKAS_HUD: LKAS_STATUS 2 = green LTA icon, BARRIERS 1 = lane lines highlighted, byte 4 bit 6 (bit 38) = follow-up dots.
+  openpilot used to send LKAS_STATUS 1 and never the dots; now it sends 2 while steering, BARRIERS 0 while the dots show.
+- Dots: steering (latActive) behind a lead (leadVisible, already debounced) while the model sees less than two lane lines, held 1 s.
+- controlsd: Toyota left/right lane-visible flags come from modelV2.laneLineProbs (inner lines, 0.55 on / 0.40 off) instead of always True.
+- Frames checked against the research doc (95 04 0c 00 00 2c 38 02 steering, a4 04 0c 00 40 2c 38 02 follow-up): test_ars510_dash_icons.py.
+- Off switch: create /data/ars510_no_dash_icons (read at start). Works in LTA and LKA torque mode, no panda change.
