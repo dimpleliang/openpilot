@@ -1,3 +1,5 @@
+import os
+
 from opendbc.car import Bus, structs, get_safety_config, uds
 from opendbc.car.toyota.carstate import CarState
 from opendbc.car.toyota.carcontroller import CarController
@@ -5,10 +7,21 @@ from opendbc.car.toyota.radar_interface import RadarInterface
 from opendbc.car.toyota.values import Ecu, CAR, DBC, ToyotaFlags, CarControllerParams, TSS2_CAR, RADAR_ACC_CAR, NO_DSU_CAR, \
                                                   MIN_ACC_SPEED, EPS_SCALE, NO_STOP_TIMER_CAR, ToyotaSafetyFlags, UNSUPPORTED_DSU_CAR
 from opendbc.car.disable_ecu import disable_ecu
-from opendbc.car.interfaces import CarInterfaceBase
+from opendbc.car.interfaces import CarInterfaceBase, get_torque_params
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
 SteerControlType = structs.CarParams.SteerControlType
+
+# dimpleliang/ars510: opt-in LKA torque steering for the Japan-built RAV4 2023 (12/06).
+# The 2023+ RAV4 uses LTA angle control, where the EPS changes its own torque at only ~1100 units/s (the wheel waits
+# ~0.4 s before unwinding out of a curve, see ARS510_RADAR.md). Japan-built cars (EPS firmware 8965B42...) also accept
+# LKA torque commands: comma enabled that for 8965B42371 in openpilot #29896 and reverted it in #29978 because the stock
+# camera never uses LKA on these cars; a community report (8965B42381, run as 'RAV4 2022') found it working.
+# With this file present at start, and only for that EPS family, the platform is treated as torque-steered with the
+# RAV4 2022 torque tune; everything else of the 2023 platform (radar ACC, ARS510) stays. Known cost: the 2022 tune
+# tops out near 1.9 m/s^2 of lateral acceleration against 3.0-3.4 with LTA. Remove the file (offroad) to go back.
+LKA_TORQUE_FILE = '/data/ars510_lka_torque'
+LKA_TORQUE_EPS_PREFIX = b'8965B42'
 
 
 class CarInterface(CarInterfaceBase):
@@ -37,6 +50,15 @@ class CarInterface(CarInterfaceBase):
       ret.safetyConfigs[0].safetyParam |= ToyotaSafetyFlags.SECOC.value
       ret.dashcamOnly = is_release
 
+    # dimpleliang/ars510: opt-in LKA torque steering (see LKA_TORQUE_FILE above)
+    torque_tune_candidate = candidate
+    jp_eps = any(fw.ecu == Ecu.eps and fw.fwVersion.startswith(LKA_TORQUE_EPS_PREFIX) for fw in car_fw)
+    if candidate == CAR.TOYOTA_RAV4_TSS2_2023 and ret.flags & ToyotaFlags.ANGLE_CONTROL and jp_eps and os.path.exists(LKA_TORQUE_FILE):
+      ret.flags &= ~ToyotaFlags.ANGLE_CONTROL.value
+      torque_tune_candidate = CAR.TOYOTA_RAV4_TSS2_2022
+      # the lateral acceleration the torque tune can reach, not the 3.0 listed for the LTA platform
+      ret.maxLateralAccel = get_torque_params()[torque_tune_candidate]['MAX_LAT_ACCEL_MEASURED']
+
     if ret.flags & ToyotaFlags.ANGLE_CONTROL:
       ret.steerControlType = SteerControlType.angle
       ret.safetyConfigs[0].safetyParam |= ToyotaSafetyFlags.LTA.value
@@ -45,7 +67,7 @@ class CarInterface(CarInterfaceBase):
       ret.steerActuatorDelay = 0.18
       ret.steerLimitTimer = 0.8
     else:
-      CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
+      CarInterfaceBase.configure_torque_tune(torque_tune_candidate, ret.lateralTuning)
 
       ret.steerActuatorDelay = 0.12  # Default delay, Prius has larger delay
       ret.steerLimitTimer = 0.4
