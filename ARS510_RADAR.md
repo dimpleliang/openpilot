@@ -1277,3 +1277,11 @@ Source: ds-sebastian/toyota-openpilot-research doc 07 (patches 10 and 11, ported
 - controlsd: Toyota left/right lane-visible flags come from modelV2.laneLineProbs (inner lines, 0.55 on / 0.40 off) instead of always True.
 - Frames checked against the research doc (95 04 0c 00 00 2c 38 02 steering, a4 04 0c 00 40 2c 38 02 follow-up): test_ars510_dash_icons.py.
 - Off switch: create /data/ars510_no_dash_icons (read at start). Works in LTA and LKA torque mode, no panda change.
+
+## radard 前車保持（lead hold）
+
+來源：ds-sebastian 研究文件 14。相機對前車信心掉到 0.7 以下時，若上一幀 radard 追蹤的雷達軌跡仍在（|yRel|<2 m），最多繼續保持 3 秒，避免前車短暫掉失造成 ACC 突然放開再接回。
+- 只作用於 leadOne；保持期間不做視覺融合。
+- 關閉開關：在 comma 上建立 `/data/ars510_no_lead_hold`，重啟後生效。
+- 以 41.4 小時行駛 rlog 重播評估前車短暫掉失（3 秒內回來、|ΔdRel|<6 m）。
+- 測試：`openpilot/selfdrive/controls/tests/test_ars510_lead_hold.py`（5 項）。

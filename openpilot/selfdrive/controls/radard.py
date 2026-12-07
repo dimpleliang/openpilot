@@ -172,6 +172,14 @@ KEEP_DIST_MIN_M = 8.0
 KEEP_FARTHER_M = 2.0
 KEEP_LAT_M = 1.5
 
+# dimpleliang/ars510: lead hold (ds-sebastian research doc 14). While the camera is unsure (filtered lead prob < HOLD_MAX_PROB)
+# the radar track radard followed on the previous frame is kept, as long as it still exists and stays within HOLD_MAX_Y of the
+# path, for at most HOLD_FRAMES (3 s). A confident camera lead always wins. Lead one only. Off switch: /data/ars510_no_lead_hold.
+HOLD_MAX_PROB = 0.7
+HOLD_MAX_Y = 2.0
+HOLD_FRAMES = round(3.0 / DT_MDL)
+LEAD_HOLD_OFF_FILE = '/data/ars510_no_lead_hold'
+
 
 # dimpleliang/ars510: a two-wheeler in the ego path. The camera's lead is often the car beyond a scooter riding in our lane
 # (Taiwan: 6/6 such episodes on 21 Oct verified on video, 33 episodes / 91 s in 206 min). The ARS510 classifies objects;
@@ -285,16 +293,26 @@ def get_RadarState_from_vision(lead_msg: capnp._DynamicStructReader, v_ego: floa
 
 def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capnp._DynamicStructReader,
              model_v_ego: float, lead_prob: float, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
-             low_speed_override: bool = True, keep_id: int | None = None, fuse_vision: bool = False) -> dict[str, Any]:
+             low_speed_override: bool = True, keep_id: int | None = None, fuse_vision: bool = False,
+             hold_frames: int = HOLD_FRAMES, hold_out: list | None = None) -> dict[str, Any]:
   # Determine leads, this is where the essential logic happens
   if len(tracks) > 0 and ready and lead_prob > .5:
     track = match_vision_to_track(v_ego, lead_msg, tracks, keep_id)
   else:
     track = None
 
+  # Lead hold: keep the radar track followed on the previous frame while the camera is unsure (default hold_frames disables it)
+  held = False
+  if track is None and ready and keep_id is not None and lead_prob < HOLD_MAX_PROB and hold_frames < HOLD_FRAMES:
+    kept = tracks.get(keep_id)
+    if kept is not None and abs(kept.yRel) < HOLD_MAX_Y:
+      track, held = kept, True
+  if hold_out is not None:
+    hold_out[0] = held
+
   lead_dict = {'present': False}
   if track is not None:
-    if fuse_vision:
+    if fuse_vision and not held:
       track.fuse_vision(v_ego + lead_msg.v[0] - model_v_ego, lead_msg.vStd[0])
     lead_dict = track.get_RadarState(lead_prob)
     lead_dict = get_custom_yrel(CP, CP_SP, lead_dict, lead_msg)
@@ -341,6 +359,8 @@ class RadarD:
 
     self.ready = False
     self.keep_ids: list[int | None] = [None, None]
+    self.hold_frames = 0                       # consecutive cycles leadOne was held while the camera was unsure
+    self.hold_on = not os.path.exists(LEAD_HOLD_OFF_FILE)  # read at start
     self.vru_classes: dict[int, int] = {}     # track id -> radar class, settled two-wheelers only
     self.vru_cnt: dict[int, int] = {}         # consecutive cycles a two-wheeler qualified as an in-path override
     self.vru_active: int | None = None        # track id currently overriding leadOne
@@ -418,9 +438,12 @@ class RadarD:
         else:
           self.lead_prob_filters[i].update(lead_prob)
 
+      hold_out = [False]
       self.radar_state.leadOne = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
                                           self.CP, self.CP_SP, low_speed_override=True, keep_id=self.keep_ids[0],
-                                          fuse_vision=self.fuse_vision)
+                                          fuse_vision=self.fuse_vision,
+                                          hold_frames=self.hold_frames if self.hold_on else HOLD_FRAMES, hold_out=hold_out)
+      self.hold_frames = self.hold_frames + 1 if hold_out[0] else 0
       self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
                                           self.CP, self.CP_SP, low_speed_override=False, keep_id=self.keep_ids[1])
       self.keep_ids = [lead.radarTrackId if (lead.present and lead.radar) else None
