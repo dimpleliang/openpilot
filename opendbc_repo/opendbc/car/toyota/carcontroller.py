@@ -11,9 +11,16 @@ from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.toyota import toyotacan
 # dimpleliang/ars510: switch off file for the dash icons (read at start), see ARS510_RADAR.md
 DASH_ICONS_OFF_FILE = '/data/ars510_no_dash_icons'
+# dimpleliang/ars510: EPS torque limit test. The file holds the torque cap (clamped 1500..2000), re-read every 1 s.
+# The cap only applies while the torque controller is saturated, so normal driving is unchanged.
+TORQUE_EXT_FILE = '/data/ars510_torque_ext'
+STEER_BASE = 1500  # torque value of actuators.torque == 1.0
+TORQUE_EXT_HARD_MAX = 2000  # = panda limit with TORQUE_EXT
+TORQUE_EXT_SATURATED = 0.98  # |actuators.torque| above this counts as saturated
 
 from opendbc.car.toyota.values import CAR, NO_STOP_TIMER_CAR, TSS2_CAR, \
                                         CarControllerParams, ToyotaFlags
+from opendbc.sunnypilot.car.toyota.values import ToyotaSafetyFlagsSP
 from opendbc.can import CANPacker
 
 from opendbc.sunnypilot.car.toyota.enhanced_bsm import EnhancedBsmCarController
@@ -63,6 +70,10 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     CarControllerBase.__init__(self, dbc_names, CP, CP_SP)
     GasInterceptorCarController.__init__(self, CP, CP_SP)
     self.params = CarControllerParams(self.CP)
+    self.torque_ext = bool(CP_SP.safetyParam & ToyotaSafetyFlagsSP.TORQUE_EXT)
+    self.torque_ext_cap = STEER_BASE
+    if self.torque_ext:
+      self.params.STEER_MAX = TORQUE_EXT_HARD_MAX  # limits are clipped to the hard max, the cap above decides
     self.last_torque = 0
     self.last_angle = 0
     # dimpleliang/ars510: driver override tracking for LTA (frames are LTA frames, 50 Hz)
@@ -130,7 +141,15 @@ class CarController(CarControllerBase, GasInterceptorCarController):
           carlog.error("SecOC synchronization MAC mismatch, wrong key?")
 
     # *** steer torque ***
-    new_torque = int(round(actuators.torque * self.params.STEER_MAX))
+    if self.torque_ext and self.frame % 100 == 0:
+      try:
+        with open(TORQUE_EXT_FILE) as f:
+          self.torque_ext_cap = int(np.clip(int(f.read().strip()), STEER_BASE, TORQUE_EXT_HARD_MAX))
+      except Exception:
+        self.torque_ext_cap = STEER_BASE
+    new_torque = int(round(actuators.torque * STEER_BASE))
+    if self.torque_ext and abs(actuators.torque) >= TORQUE_EXT_SATURATED:
+      new_torque = int(math.copysign(self.torque_ext_cap, actuators.torque))  # saturated: use the test cap
     apply_torque = apply_meas_steer_torque_limits(new_torque, self.last_torque, CS.out.steeringTorqueEps, self.params)
 
     # >100 degree/sec steering fault prevention
@@ -411,7 +430,7 @@ class CarController(CarControllerBase, GasInterceptorCarController):
       can_sends.extend(self.brake_probe.update(self.frame))
 
     new_actuators = actuators.as_builder()
-    new_actuators.torque = apply_torque / self.params.STEER_MAX
+    new_actuators.torque = float(np.clip(apply_torque / STEER_BASE, -1., 1.))  # torqueOutputCan keeps the raw value
     new_actuators.torqueOutputCan = apply_torque
     new_actuators.steeringAngleDeg = self.last_angle
     new_actuators.accel = self.accel

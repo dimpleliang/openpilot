@@ -73,6 +73,9 @@ static bool toyota_secoc = false;
 static bool toyota_alt_brake = false;
 static bool toyota_stock_longitudinal = false;
 static bool toyota_lta = false;
+// dimpleliang/ars510: EPS torque limit test. Only set by the SP param TORQUE_EXT (default off): max_torque 1500 -> 2000.
+// Rates (up 15, down 25 which must stay < 45) and the 350 error limit are NOT changed.
+static bool toyota_torque_ext = false;
 static int toyota_dbc_eps_torque_factor = 100;   // conversion factor for STEER_TORQUE_EPS in %: see dbc file
 
 static uint32_t toyota_compute_checksum(const CANPacket_t *msg) {
@@ -215,7 +218,7 @@ static void toyota_rx_hook(const CANPacket_t *msg) {
 
 static bool toyota_tx_hook(const CANPacket_t *msg) {
   const TorqueSteeringLimits TOYOTA_TORQUE_STEERING_LIMITS = {
-    .max_torque = 1500,
+    .max_torque = toyota_torque_ext ? 2000 : 1500,   // ars510: 2000 only with TORQUE_EXT
     .max_rate_up = 15,          // ramp up slow
     .max_rate_down = 25,        // ramp down fast
     .max_torque_error = 350,    // max torque cmd in excess of motor torque
@@ -473,6 +476,7 @@ static safety_config toyota_init(uint16_t param) {
   const uint32_t TOYOTA_PARAM_LTA = 4UL << TOYOTA_PARAM_OFFSET;
 
   const uint16_t TOYOTA_PARAM_SP_UNSUPPORTED_DSU = 1;
+  const uint16_t TOYOTA_PARAM_SP_TORQUE_EXT = 4;
   const uint16_t TOYTOA_PARAM_SP_GAS_INTERCEPTOR = 2;
 
 #ifdef ALLOW_DEBUG
@@ -483,6 +487,7 @@ static safety_config toyota_init(uint16_t param) {
   toyota_alt_brake = GET_FLAG(param, TOYOTA_PARAM_ALT_BRAKE);
   toyota_stock_longitudinal = GET_FLAG(param, TOYOTA_PARAM_STOCK_LONGITUDINAL);
   toyota_lta = GET_FLAG(param, TOYOTA_PARAM_LTA);
+  toyota_torque_ext = GET_FLAG(current_safety_param_sp, TOYOTA_PARAM_SP_TORQUE_EXT);
   toyota_dbc_eps_torque_factor = param & TOYOTA_EPS_FACTOR;
 
   const bool toyota_unsupported_dsu = GET_FLAG(current_safety_param_sp, TOYOTA_PARAM_SP_UNSUPPORTED_DSU);

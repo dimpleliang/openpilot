@@ -1285,3 +1285,14 @@ Source: ds-sebastian/toyota-openpilot-research doc 07 (patches 10 and 11, ported
 - 關閉開關：在 comma 上建立 `/data/ars510_no_lead_hold`，重啟後生效。
 - 以 41.4 小時行駛 rlog 重播評估前車短暫掉失（3 秒內回來、|ΔdRel|<6 m）。
 - 測試：`openpilot/selfdrive/controls/tests/test_ars510_lead_hold.py`（5 項）。
+
+## EPS 扭力上限測試（TORQUE_EXT，12/8，預設關閉）
+
+目的：量出 LKA 扭力轉向時 EPS 實際能吃多少扭力（原本 panda/控制端上限都是 1500）。只有同時滿足下列條件才啟用，否則行為與以前完全相同：
+
+1. 車為 RAV4 2023 日規、已用 `/data/ars510_lka_torque` 切到 LKA 扭力轉向；
+2. 存在 `/data/ars510_torque_ext`，內容為扭力上限（整數，夾在 1500..2000）；**改檔案內容 1 秒內生效，建立/刪除檔案要熄火重啟車機程序才會換 panda 安全參數**。
+
+行為：panda 安全參數 `TOYOTA_PARAM_SP_TORQUE_EXT`（SP 位元 4）把 `max_torque` 由 1500 放寬到 2000；上升率 15、下降率 25（必須 < 45）、誤差 350 都不變。控制端只在扭力控制器飽和（|torque| ≥ 0.98）時改用檔案內的上限，其餘時間照舊（1.0 仍對應 1500）。
+
+測試方式：空曠停車場、低速、手在方向盤上，檔案內容 1500 → 1650 → 1800 → 2000 逐階加，每階用固定曲率繞圈，看橫向加速度是否隨扭力上升；沒有上升就是 EPS 已飽和（可能忽略 1500 以外的指令），停止。出現方向盤警示/EPS 故障燈就刪檔、熄火重啟。

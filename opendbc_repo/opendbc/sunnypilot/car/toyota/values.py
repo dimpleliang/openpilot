@@ -24,3 +24,5 @@ class ToyotaSafetyFlagsSP:
   DEFAULT = 0
   UNSUPPORTED_DSU = 1
   GAS_INTERCEPTOR = 2
+  # dimpleliang/ars510: EPS torque limit test, panda allows up to 2000 instead of 1500 (default off)
+  TORQUE_EXT = 4

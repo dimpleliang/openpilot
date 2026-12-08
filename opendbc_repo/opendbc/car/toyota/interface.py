@@ -21,6 +21,8 @@ SteerControlType = structs.CarParams.SteerControlType
 # RAV4 2022 torque tune; everything else of the 2023 platform (radar ACC, ARS510) stays. Known cost: the 2022 tune
 # tops out near 1.9 m/s^2 of lateral acceleration against 3.0-3.4 with LTA. Remove the file (offroad) to go back.
 LKA_TORQUE_FILE = '/data/ars510_lka_torque'
+# dimpleliang/ars510: EPS torque limit test (needs a car restart); the file holds the torque cap (1500..2000)
+TORQUE_EXT_FILE = '/data/ars510_torque_ext'
 LKA_TORQUE_EPS_PREFIX = b'8965B42'
 
 
@@ -152,6 +154,9 @@ class CarInterface(CarInterfaceBase):
                      car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release_sp: bool, docs: bool) -> structs.CarParamsSP:
     if candidate in UNSUPPORTED_DSU_CAR:
       ret.safetyParam |= ToyotaSafetyFlagsSP.UNSUPPORTED_DSU
+    # ars510: only for the LKA-torque RAV4 (angle control cleared by the lka_torque switch)
+    if candidate == CAR.TOYOTA_RAV4_TSS2_2023 and not (stock_cp.flags & ToyotaFlags.ANGLE_CONTROL) and os.path.exists(TORQUE_EXT_FILE):
+      ret.safetyParam |= ToyotaSafetyFlagsSP.TORQUE_EXT
 
     # Detect smartDSU, which intercepts ACC_CMD from the DSU (or radar) allowing openpilot to send it
     # 0x2AA is sent by a similar device which intercepts the radar instead of DSU on NO_DSU_CARs
