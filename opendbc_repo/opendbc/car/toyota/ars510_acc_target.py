@@ -20,7 +20,7 @@ RADAR_DBC = "ars510_acc_target"
 # bit 7 first) and a constant 0xFE (docs/05). When LAT_DIST has wrapped, the remainder is the hidden 13th bit's column 0x14.
 LAT_CHECK = bytes.fromhex("0f89ca6599c261be5fa1de6fb9d269ba5d0a058c46239fc1ee77b5d46a35944a259c4e279dc06030180c06038f272c2eefef9898771d3a74")
 LAT_WRAP_M = 40.96
-TRACK_ID_WRAP = 1 << 28  # trackId counter wraps far below FAR_TRACK_ID_BASE (1 << 29) and VRU_TRACK_ID_BASE (1 << 30) of ars510_radar_interface
+TRACK_ID_WRAP = 64  # trackIds count up inside 0..63, as the radar's own IDs did: radard's far-target log and the special trackIds (1 << 26 and up) rely on it
 
 
 def lat_dist_wrapped(dat: bytes) -> bool:

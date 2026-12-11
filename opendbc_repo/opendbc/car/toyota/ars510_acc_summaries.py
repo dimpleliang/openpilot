@@ -26,6 +26,12 @@ STALE_S, SUMMARY_ID, FAR_M, SLOPE_N, SLOPE_SPAN_S = 0.5, 64, 40.0, 8, 0.6
 # a summary this close to the ACC point is the ACC car itself (m, m); a range step this large between cycles is a glitch, a
 # new car, or two cars sharing a pair code (m)
 SAME_D_M, SAME_Y_M, JUMP_M = 1.0, 0.5, 5.0
+# 12/11: trackId of the ACC target. The radar's TARGET_ID is 6 bits and came back for a reacquired target 5 times in 58 recorded
+# minutes (ds-sebastian/ars510-radar#257, sunnypilot/opendbc#563); radard keys its tracks and the lead hold's keep_id by
+# trackId, so a reused ID could pair a new car with the previous car's track. A new trackId is issued for every new target,
+# counting up inside 0..63 (below SUMMARY_ID, and where radard's log_far_radar_only looks for the ACC target): an ID comes
+# back only after 64 other targets, long after radard dropped its track.
+ACC_ID_WRAP = 64
 
 # summary speed filter: range step (m), acceleration noise density (m^2/s^3), initial speed variance (m^2/s^2)
 STEP_M, KF_Q, KF_P0_V = 1 / 16, 0.05, 25.0
@@ -101,6 +107,7 @@ class RadarInterface(RadarInterfaceBase):
     # (0x235 alone in a CAN batch in ~11 % of bursts) and publish this cycle's speed with the last cycle's distance.
     self.last_239 = None
     self.snap = (None, None)
+    self.target_id, self.track = None, 0  # radar TARGET_ID of the published ACC point, and the trackId issued for it
 
   def update(self, can_packets):
     self.frame += 1
@@ -150,11 +157,17 @@ class RadarInterface(RadarInterfaceBase):
     ret = RadarData()
     if stale:
       ret.errors.radarUnavailableTemporary = self.last_t is not None or self.fault >= 2
+      self.target_id = None  # a target seen again after a gap is a new track
       return ret
     points = []
     acc, pos = self.snap if new_cycle else (self.acc, self.pos)
     if acc is not None and pos is not None:
-      points.append(point(acc[0], *pos, *acc[1:]))
+      if acc[0] != self.target_id:  # a new target, or the same ID after a cycle without one
+        self.target_id = acc[0]
+        self.track = (self.track + 1) % ACC_ID_WRAP
+      points.append(point(self.track, *pos, *acc[1:]))
+    else:
+      self.target_id = None  # idle: the next target gets a new trackId even if the radar hands out the same ID
     for code, d, y, ts in filter(None, self.summaries.values()):
       hist = self.hist[code]
       is_acc = pos is not None and abs(d - pos[0]) < SAME_D_M and abs(y - pos[1]) < SAME_Y_M
