@@ -20,6 +20,7 @@ RADAR_DBC = "ars510_acc_target"
 # bit 7 first) and a constant 0xFE (docs/05). When LAT_DIST has wrapped, the remainder is the hidden 13th bit's column 0x14.
 LAT_CHECK = bytes.fromhex("0f89ca6599c261be5fa1de6fb9d269ba5d0a058c46239fc1ee77b5d46a35944a259c4e279dc06030180c06038f272c2eefef9898771d3a74")
 LAT_WRAP_M = 40.96
+TRACK_ID_WRAP = 1 << 28  # trackId counter wraps far below FAR_TRACK_ID_BASE (1 << 29) and VRU_TRACK_ID_BASE (1 << 30) of ars510_radar_interface
 
 
 def lat_dist_wrapped(dat: bytes) -> bool:
@@ -42,6 +43,12 @@ class RadarInterface(RadarInterfaceBase):
     self.updated_messages = set()
     self.cycle = 0
     self.lat_wrapped = False
+    # 12/11: published trackId. The radar's TARGET_ID is only 6 bits and came back for a reacquired target 5 times in 58
+    # recorded minutes (ds-sebastian/ars510-radar#257, commaai/opendbc#3860), but radard keys its tracks and the lead hold's
+    # keep_id by trackId, so a reused ID could pair a new car with the previous car's track. A new trackId is issued for every
+    # new target: the TARGET_ID changes, or the same one returns after a cycle without a target.
+    self.target_id = None
+    self.track = 0
 
   def update(self, can_strings):
     self.updated_messages.update(self.rcp.update(can_strings))
@@ -60,14 +67,20 @@ class RadarInterface(RadarInterfaceBase):
     ret = RadarData()
     if not self.rcp.can_valid:
       ret.errors.canError = True
+      self.target_id = None  # a target seen again after an invalid cycle is a new track
       return ret
 
     target, position = self.rcp.vl["ACC_TARGET_1"], self.rcp.vl["ACC_TARGET_2"]
     if target["STATE"] == 5 and position["PRESENT"]:  # 1 = idle, with every field zero
       pt = RadarData.RadarPoint()
-      pt.trackId = int(target["TARGET_ID"])
+      if int(target["TARGET_ID"]) != self.target_id:  # a new target, or the same ID after a cycle without one
+        self.target_id = int(target["TARGET_ID"])
+        self.track = (self.track + 1) % TRACK_ID_WRAP
+      pt.trackId = self.track
       pt.dRel = position["LONG_DIST"]
       pt.yRel = position["LAT_DIST"] + LAT_WRAP_M * self.lat_wrapped
       pt.vRel = target["REL_SPEED"]
       ret.points = [pt]  # assigned as a list: forks with capnp-backed structs (sunnypilot) take list assignment only
+    else:
+      self.target_id = None  # idle: the next target gets a new trackId even if the radar hands out the same ID
     return ret
