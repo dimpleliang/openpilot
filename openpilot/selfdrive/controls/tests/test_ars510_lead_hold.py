@@ -23,7 +23,8 @@ for _name in ('msgq', 'msgq.visionipc', 'openpilot.cereal.messaging', 'openpilot
 from types import SimpleNamespace
 
 from openpilot.common.realtime import DT_MDL
-from openpilot.selfdrive.controls.radard import (HOLD_FRAMES, HOLD_MAX_PROB, HOLD_MAX_Y, KalmanParams, Track, get_lead)
+from openpilot.selfdrive.controls.radard import (HOLD_FRAMES, HOLD_JUMP_D_M, HOLD_JUMP_Y_M, HOLD_MAX_PROB, HOLD_MAX_Y, KEEP_FARTHER_M,
+KEEP_FARTHER_STOP_M, KEEP_FARTHER_STOP_V, KalmanParams, Track, get_lead)
 
 CP = SimpleNamespace(brand='toyota')
 CP_SP = SimpleNamespace(flags=0)
@@ -73,3 +74,42 @@ def test_track_gone_or_out_of_path_is_not_held():
 def test_nothing_held_without_a_previous_track():
   out, held = _lead(_track(), prob=0.2, keep_id=None)
   assert not held and not out['present']
+
+
+def _lead_prev(track, prev_lead, prob=0.2):
+  box = [False]
+  out = get_lead(20., True, {track.identifier: track}, _lead_msg(), 20., prob, CP, CP_SP, low_speed_override=False, keep_id=5, hold_frames=0,
+                 hold_out=box, prev_lead=prev_lead)
+  return out, box[0]
+
+
+def test_hold_requires_the_track_to_continue_the_previous_lead():
+  t = _track(d=40., y=0.3, v_rel=0.)
+  assert _lead_prev(t, (40., 0.3, 0.))[1]  # same place: held
+  assert _lead_prev(t, (40. + HOLD_JUMP_D_M - 0.5, 0.3, 0.))[1]  # small move: held
+  assert not _lead_prev(t, (40. + HOLD_JUMP_D_M + 0.5, 0.3, 0.))[1]  # the radar jumped to another object in range
+  assert not _lead_prev(t, (40., 0.3 - HOLD_JUMP_Y_M - 0.3, 0.))[1]  # ... or sideways
+  assert _lead_prev(t, None)[1]  # no previous lead known: the old behaviour
+
+
+def test_hold_continuity_uses_the_closing_speed():
+  t = _track(d=40., y=0.3, v_rel=0.)
+  # previous lead 4 m farther but closing at 80 m/s: predicted one cycle later = 40 m, so the track is continuous
+  assert _lead_prev(t, (40. + 4., 0.3, -80.))[1]
+
+
+def _farther_lead(v_ego, track_d, vision_d):
+  # camera lead at vision_d, the radar track (the previous lead, keep_id) at track_d
+  t = _track(d=track_d, y=0.3)
+  msg = _lead_msg(x=vision_d + 1.52)
+  msg.v = [v_ego] * 5  # the camera lead moves with ego, so the speed check passes and only the distance rule decides
+  box = [False]
+  return get_lead(v_ego, True, {t.identifier: t}, msg, v_ego, 0.9, CP, CP_SP, low_speed_override=False, keep_id=5, hold_frames=0, hold_out=box)
+
+
+def test_radar_may_be_farther_than_camera_only_when_stopped():
+  far = KEEP_FARTHER_M + 4.  # farther than the moving rule allows, within the stopped one
+  assert far < KEEP_FARTHER_STOP_M
+  assert _farther_lead(0.5, 20. + far, 20.)['radar']  # stopped: radar track kept
+  assert not _farther_lead(KEEP_FARTHER_STOP_V + 0.5, 20. + far, 20.)['radar']  # moving: the camera lead takes over
+  assert not _farther_lead(0.5, 20. + KEEP_FARTHER_STOP_M + 1., 20.)['radar']  # even stopped, not beyond the wider limit

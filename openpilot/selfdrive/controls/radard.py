@@ -171,6 +171,11 @@ KEEP_DIST_FRAC = 0.5
 KEEP_DIST_MIN_M = 8.0
 KEEP_FARTHER_M = 2.0
 KEEP_LAT_M = 1.5
+# dimpleliang/ars510: at a standstill the camera often reads a close lead 5+ m nearer than the radar (queue, 8 vs 13 m) and the 2 m rule
+# above flips the lead radar <-> camera with 5 m jumps. Below KEEP_FARTHER_STOP_V the radar track may be KEEP_FARTHER_STOP_M farther.
+# Replay of 3258 rlog segments (53 h): radar-lead losses -25 %, lead jumps > 5 m -31 %, no change while moving.
+KEEP_FARTHER_STOP_M = 8.0
+KEEP_FARTHER_STOP_V = 1.0
 
 # dimpleliang/ars510: lead hold (ds-sebastian research doc 14). While the camera is unsure (filtered lead prob < HOLD_MAX_PROB)
 # the radar track radard followed on the previous frame is kept, as long as it still exists and stays within HOLD_MAX_Y of the
@@ -178,6 +183,10 @@ KEEP_LAT_M = 1.5
 HOLD_MAX_PROB = 0.7
 HOLD_MAX_Y = 2.0
 HOLD_FRAMES = round(3.0 / DT_MDL)
+# dimpleliang/ars510: a held track must continue the previous lead (predicted from its vRel); a track that jumped (the radar now follows
+# another object) is not held. Replay of 3258 rlog segments: wrong holds 7 -> 2.
+HOLD_JUMP_D_M = 3.0
+HOLD_JUMP_Y_M = 1.5
 LEAD_HOLD_OFF_FILE = '/data/ars510_no_lead_hold'
 
 
@@ -266,7 +275,7 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks
   kept = tracks.get(keep_id) if keep_id is not None else None
   if kept is not None:
     keep_dist = abs(kept.dRel - offset_vision_dist) < max(offset_vision_dist * KEEP_DIST_FRAC, KEEP_DIST_MIN_M)
-    not_farther = kept.dRel < offset_vision_dist + KEEP_FARTHER_M
+    not_farther = kept.dRel < offset_vision_dist + (KEEP_FARTHER_STOP_M if v_ego < KEEP_FARTHER_STOP_V else KEEP_FARTHER_M)
     on_lead = abs(kept.yRel + lead.y[0]) < KEEP_LAT_M
     keep_vel = (abs(kept.vRel + v_ego - lead.v[0]) < 10) or (v_ego + kept.vRel > 3)
     if keep_dist and not_farther and on_lead and keep_vel:
@@ -294,7 +303,8 @@ def get_RadarState_from_vision(lead_msg: capnp._DynamicStructReader, v_ego: floa
 def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capnp._DynamicStructReader,
              model_v_ego: float, lead_prob: float, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
              low_speed_override: bool = True, keep_id: int | None = None, fuse_vision: bool = False,
-             hold_frames: int = HOLD_FRAMES, hold_out: list | None = None) -> dict[str, Any]:
+             hold_frames: int = HOLD_FRAMES, hold_out: list | None = None,
+             prev_lead: tuple[float, float, float] | None = None) -> dict[str, Any]:
   # Determine leads, this is where the essential logic happens
   if len(tracks) > 0 and ready and lead_prob > .5:
     track = match_vision_to_track(v_ego, lead_msg, tracks, keep_id)
@@ -305,7 +315,10 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
   held = False
   if track is None and ready and keep_id is not None and lead_prob < HOLD_MAX_PROB and hold_frames < HOLD_FRAMES:
     kept = tracks.get(keep_id)
-    if kept is not None and abs(kept.yRel) < HOLD_MAX_Y:
+    # prev_lead = (dRel, yRel, vRel) of last cycle's radar lead: the kept track must continue it
+    continuous = prev_lead is None or (abs(kept.dRel - (prev_lead[0] + prev_lead[2] * DT_MDL)) <= HOLD_JUMP_D_M and
+                                       abs(kept.yRel - prev_lead[1]) <= HOLD_JUMP_Y_M) if kept is not None else False
+    if kept is not None and abs(kept.yRel) < HOLD_MAX_Y and continuous:
       track, held = kept, True
   if hold_out is not None:
     hold_out[0] = held
@@ -359,6 +372,7 @@ class RadarD:
 
     self.ready = False
     self.keep_ids: list[int | None] = [None, None]
+    self.prev_lead: tuple[float, float, float] | None = None  # last cycle's radar leadOne (dRel, yRel, vRel), for the hold continuity check
     self.hold_frames = 0                       # consecutive cycles leadOne was held while the camera was unsure
     self.hold_on = not os.path.exists(LEAD_HOLD_OFF_FILE)  # read at start
     self.vru_classes: dict[int, int] = {}     # track id -> radar class, settled two-wheelers only
@@ -442,7 +456,8 @@ class RadarD:
       self.radar_state.leadOne = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
                                           self.CP, self.CP_SP, low_speed_override=True, keep_id=self.keep_ids[0],
                                           fuse_vision=self.fuse_vision,
-                                          hold_frames=self.hold_frames if self.hold_on else HOLD_FRAMES, hold_out=hold_out)
+                                          hold_frames=self.hold_frames if self.hold_on else HOLD_FRAMES, hold_out=hold_out,
+                                          prev_lead=self.prev_lead)
       self.hold_frames = self.hold_frames + 1 if hold_out[0] else 0
       self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
                                           self.CP, self.CP_SP, low_speed_override=False, keep_id=self.keep_ids[1])
@@ -450,8 +465,11 @@ class RadarD:
                        for lead in (self.radar_state.leadOne, self.radar_state.leadTwo)]
       self.vru_override(sm['modelV2'].position)
       self.log_far_radar_only()
+      l1 = self.radar_state.leadOne
+      self.prev_lead = (l1.dRel, l1.yRel, l1.vRel) if (l1.present and l1.radar) else None
     else:
       self.keep_ids = [None, None]
+      self.prev_lead = None
       self.vru_cnt.clear()
       self.vru_active = None
 
