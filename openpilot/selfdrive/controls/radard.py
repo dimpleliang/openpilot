@@ -171,6 +171,21 @@ KEEP_DIST_FRAC = 0.5
 KEEP_DIST_MIN_M = 8.0
 KEEP_FARTHER_M = 2.0
 KEEP_LAT_M = 1.5
+# dimpleliang/ars510: below KEEP_LAT_SLOW_V the kept track may sit KEEP_LAT_SLOW_M off the camera lead (city queues, slow curves:
+# the camera's lateral reading of a close lead wanders). Above it the 1.5 m rule stays, so a lead that moved into the next lane is
+# not followed on the highway. Sweep on 9775 rlog segments (160 h, route-held-out test half, see MATCH_FRAC_* below).
+KEEP_LAT_SLOW_M = 2.0
+KEEP_LAT_SLOW_V = 20.0
+# dimpleliang/ars510: camera <-> radar match window. Stock: 25 % of the camera range, at least 5 m. The camera reads a far lead
+# about 26 % short of the radar (median, same car by speed / lateral position, 40-80 m), right at the 25 % edge, so the lead
+# flipped radar <-> camera with 10+ m jumps; and at < 20 m the 5 m floor let a different car match. The window now widens from
+# 25 % at 40 m to 30 % at 80 m, with a 3 m floor. Sweep (9775 segments, 160 h; 305-route bootstrap 95 %), with KEEP_LAT_SLOW_*:
+# lead jumps > 10 m -17 % [-19, -15], > 5 m -27 %, radar-vs-camera disagreement > 5 m while moving +2 % (farther) / +4 % (closer),
+# next-lane lead 0 %; cut-in, braking-lead and stopped-object response unchanged. Real planner (MPC + ars510 rules, Docker, 51 h
+# engaged): hard braking +0.3 % [-0.0, +0.7], braking < -1 m/s^2 +0.0 %, no FCW change.
+MATCH_FRAC_BP = [40., 80.]
+MATCH_FRAC_V = [0.25, 0.30]
+MATCH_MIN_M = 3.0
 # dimpleliang/ars510: at a standstill the camera often reads a close lead 5+ m nearer than the radar (queue, 8 vs 13 m) and the 2 m rule
 # above flips the lead radar <-> camera with 5 m jumps. Below KEEP_FARTHER_STOP_V the radar track may be KEEP_FARTHER_STOP_M farther.
 # Replay of 3258 rlog segments (53 h): radar-lead losses -25 %, lead jumps > 5 m -31 %, no change while moving.
@@ -267,7 +282,8 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks
 
   # if no 'sane' match is found return -1
   # stationary radar points can be false positives
-  dist_sane = abs(track.dRel - offset_vision_dist) < max([(offset_vision_dist)*.25, 5.0])
+  match_frac = float(np.interp(offset_vision_dist, MATCH_FRAC_BP, MATCH_FRAC_V))
+  dist_sane = abs(track.dRel - offset_vision_dist) < max(offset_vision_dist * match_frac, MATCH_MIN_M)
   vel_sane = (abs(track.vRel + v_ego - lead.v[0]) < 10) or (v_ego + track.vRel > 3)
   if dist_sane and vel_sane:
     return track
@@ -276,7 +292,7 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks
   if kept is not None:
     keep_dist = abs(kept.dRel - offset_vision_dist) < max(offset_vision_dist * KEEP_DIST_FRAC, KEEP_DIST_MIN_M)
     not_farther = kept.dRel < offset_vision_dist + (KEEP_FARTHER_STOP_M if v_ego < KEEP_FARTHER_STOP_V else KEEP_FARTHER_M)
-    on_lead = abs(kept.yRel + lead.y[0]) < KEEP_LAT_M
+    on_lead = abs(kept.yRel + lead.y[0]) < (KEEP_LAT_SLOW_M if v_ego < KEEP_LAT_SLOW_V else KEEP_LAT_M)
     keep_vel = (abs(kept.vRel + v_ego - lead.v[0]) < 10) or (v_ego + kept.vRel > 3)
     if keep_dist and not_farther and on_lead and keep_vel:
       return kept

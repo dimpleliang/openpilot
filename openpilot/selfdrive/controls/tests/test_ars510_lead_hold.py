@@ -24,7 +24,8 @@ from types import SimpleNamespace
 
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.radard import (HOLD_FRAMES, HOLD_JUMP_D_M, HOLD_JUMP_Y_M, HOLD_MAX_PROB, HOLD_MAX_Y, KEEP_FARTHER_M,
-KEEP_FARTHER_STOP_M, KEEP_FARTHER_STOP_V, KalmanParams, Track, get_lead)
+                                                 KEEP_FARTHER_STOP_M, KEEP_FARTHER_STOP_V, KEEP_LAT_M, KEEP_LAT_SLOW_M, KEEP_LAT_SLOW_V,
+                                                 MATCH_MIN_M, KalmanParams, Track, get_lead, match_vision_to_track)
 
 CP = SimpleNamespace(brand='toyota')
 CP_SP = SimpleNamespace(flags=0)
@@ -113,3 +114,32 @@ def test_radar_may_be_farther_than_camera_only_when_stopped():
   assert _farther_lead(0.5, 20. + far, 20.)['radar']  # stopped: radar track kept
   assert not _farther_lead(KEEP_FARTHER_STOP_V + 0.5, 20. + far, 20.)['radar']  # moving: the camera lead takes over
   assert not _farther_lead(0.5, 20. + KEEP_FARTHER_STOP_M + 1., 20.)['radar']  # even stopped, not beyond the wider limit
+
+
+def _match(track_d, vision_d, v_ego=20., track_y=0.3, keep=False):
+  # camera lead at vision_d (moving with ego), one radar track at track_d; keep=True makes it the previous lead
+  t = _track(d=track_d, y=track_y)
+  msg = _lead_msg(x=vision_d + 1.52)
+  msg.v = [v_ego] * 5
+  return match_vision_to_track(v_ego, msg, {t.identifier: t}, keep_id=5 if keep else None)
+
+
+def test_match_window_widens_with_range():
+  # 40 m and nearer: 25 % as before
+  assert _match(40. + 9.5, 40.) is not None and _match(40. + 10.5, 40.) is None
+  # 80 m: 30 % (the camera reads far leads ~26 % short)
+  assert _match(80. + 23.5, 80.) is not None and _match(80. + 24.5, 80.) is None
+
+
+def test_match_floor_is_three_metres():
+  assert _match(8. + MATCH_MIN_M - 0.5, 8.) is not None
+  assert _match(8. + MATCH_MIN_M + 0.5, 8.) is None  # the stock 5 m floor accepted this one
+
+
+def test_kept_lead_lateral_window_wider_only_below_highway_speed():
+  # keep path only: the track is 9 m nearer than the camera range at 30 m (outside the match window, inside the keep window)
+  off = KEEP_LAT_M + 0.3
+  assert off < KEEP_LAT_SLOW_M
+  y = 0.3 + off  # lead.y = -0.3 in _lead_msg, so |yRel + y| = off
+  assert _match(30. - 9., 30., v_ego=KEEP_LAT_SLOW_V - 5., track_y=y, keep=True) is not None
+  assert _match(30. - 9., 30., v_ego=KEEP_LAT_SLOW_V + 5., track_y=y, keep=True) is None
