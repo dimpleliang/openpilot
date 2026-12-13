@@ -406,6 +406,7 @@ typedef struct {
   bool toyota_alt_brake;
   bool toyota_stock_longitudinal;
   bool toyota_lta;
+  bool toyota_torque_ext;  // dimpleliang: EPS torque limit test (SP flag TORQUE_EXT), max_torque 1500 -> 2000
   int toyota_dbc_eps_torque_factor;   // conversion factor for STEER_TORQUE_EPS in %: see dbc file
 
   bool volkswagen_longitudinal;

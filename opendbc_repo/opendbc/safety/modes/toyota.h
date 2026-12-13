@@ -211,7 +211,7 @@ static bool toyota_torque_over_limit(const struct sample_t *sample, const int li
 
 static bool toyota_tx_hook(const CANPacket_t *msg) {
   const TorqueSteeringLimits TOYOTA_TORQUE_STEERING_LIMITS = {
-    .max_torque = 1500,
+    .max_torque = safety_setup.toyota_torque_ext ? 2000 : 1500,  // dimpleliang: 2000 only with SP flag TORQUE_EXT (default off)
     .max_rate_up = 15,          // ramp up slow
     .max_rate_down = 25,        // ramp down fast
     .max_torque_error = 350,    // max torque cmd in excess of motor torque
@@ -423,6 +423,7 @@ static safety_config toyota_init(uint16_t param) {
 
   const uint16_t TOYOTA_PARAM_SP_UNSUPPORTED_DSU = 1;
   const uint16_t TOYTOA_PARAM_SP_GAS_INTERCEPTOR = 2;
+  const uint16_t TOYOTA_PARAM_SP_TORQUE_EXT = 4;  // dimpleliang: EPS torque limit test; rates (15 / 25) and the 350 error limit unchanged
 
 #ifdef ALLOW_DEBUG
   const uint32_t TOYOTA_PARAM_SECOC = 8UL << TOYOTA_PARAM_OFFSET;
@@ -432,6 +433,7 @@ static safety_config toyota_init(uint16_t param) {
   safety_setup.toyota_alt_brake = GET_FLAG(param, TOYOTA_PARAM_ALT_BRAKE);
   safety_setup.toyota_stock_longitudinal = GET_FLAG(param, TOYOTA_PARAM_STOCK_LONGITUDINAL);
   safety_setup.toyota_lta = GET_FLAG(param, TOYOTA_PARAM_LTA);
+  safety_setup.toyota_torque_ext = GET_FLAG(safety_setup.current_safety_param_sp, TOYOTA_PARAM_SP_TORQUE_EXT);
   uint32_t eps_factor = param & TOYOTA_EPS_FACTOR;
   safety_setup.toyota_dbc_eps_torque_factor = (int)eps_factor;
 

@@ -14,7 +14,7 @@ from opendbc.car.vehicle_model import VehicleModel
 from opendbc.can import CANPacker
 
 from opendbc.sunnypilot.car.toyota.gas_interceptor import GasInterceptorCarController
-from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, TSS2_SMOOTH_KI
+from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP, TSS2_SMOOTH_KI
 
 Ecu = structs.CarParams.Ecu
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -38,6 +38,15 @@ def get_safety_CP():
 # LKA limits
 # EPS faults if you apply torque while the steering rate is above 100 deg/s for too long
 MAX_STEER_RATE = 100  # deg/s
+
+# dimpleliang: EPS torque limit test (default off). Active only with the SP flag TORQUE_EXT (set at start when this file exists,
+# see interface). The file holds the torque cap (clamped 1500..2000) and is re-read every 1 s. The cap only applies while the
+# torque controller is saturated, so ordinary steering is unchanged. On 12/08 (ars510-dev) the EPS faulted once at 1650
+# ("steering assist temporarily unavailable"): go up in small steps.
+TORQUE_EXT_FILE = '/data/ars510_torque_ext'
+STEER_BASE = 1500  # torque value of actuators.torque == 1.0
+TORQUE_EXT_HARD_MAX = 2000  # = panda limit with TORQUE_EXT
+TORQUE_EXT_SATURATED = 0.98  # |actuators.torque| above this counts as saturated
 MAX_STEER_RATE_FRAMES = 17  # tx control frames needed before torque can be cut
 
 # EPS allows user torque above threshold for 50 frames before permanently faulting
@@ -65,6 +74,10 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     CarControllerBase.__init__(self, dbc_names, CP, CP_SP)
     GasInterceptorCarController.__init__(self, CP, CP_SP)
     self.params = CarControllerParams(self.CP)
+    self.torque_ext = bool(CP_SP.safetyParam & ToyotaSafetyFlagsSP.TORQUE_EXT)
+    self.torque_ext_cap = STEER_BASE
+    if self.torque_ext:
+      self.params.STEER_MAX = TORQUE_EXT_HARD_MAX  # rate / error limits clip to the hard max, the cap below decides
     self.last_torque = 0
     self.last_angle = 0
     self.lta_active = False
@@ -123,7 +136,15 @@ class CarController(CarControllerBase, GasInterceptorCarController):
           carlog.error("SecOC synchronization MAC mismatch, wrong key?")
 
     # *** steer torque ***
-    new_torque = int(round(actuators.torque * self.params.STEER_MAX))
+    if self.torque_ext and self.frame % 100 == 0:
+      try:
+        with open(TORQUE_EXT_FILE) as f:
+          self.torque_ext_cap = int(np.clip(int(f.read().strip()), STEER_BASE, TORQUE_EXT_HARD_MAX))
+      except Exception:
+        self.torque_ext_cap = STEER_BASE
+    new_torque = int(round(actuators.torque * STEER_BASE))
+    if self.torque_ext and abs(actuators.torque) >= TORQUE_EXT_SATURATED:
+      new_torque = int(math.copysign(self.torque_ext_cap, actuators.torque))  # saturated: use the test cap
     apply_torque = apply_meas_steer_torque_limits(new_torque, self.last_torque, CS.out.steeringTorqueEps, self.params)
 
     # >100 degree/sec steering fault prevention
@@ -339,7 +360,7 @@ class CarController(CarControllerBase, GasInterceptorCarController):
       can_sends.append(make_tester_present_msg(0x750, 0, 0xF))
 
     new_actuators = actuators.as_builder()
-    new_actuators.torque = apply_torque / self.params.STEER_MAX
+    new_actuators.torque = float(np.clip(apply_torque / STEER_BASE, -1., 1.))  # torqueOutputCan keeps the raw value
     new_actuators.torqueOutputCan = apply_torque
     new_actuators.steeringAngleDeg = self.last_angle
     new_actuators.accel = self.accel

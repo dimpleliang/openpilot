@@ -1,3 +1,4 @@
+import os
 from opendbc.car import Bus, structs, get_safety_config, uds
 from opendbc.car.toyota.carstate import CarState
 from opendbc.car.toyota.carcontroller import CarController
@@ -7,6 +8,10 @@ from opendbc.car.toyota.values import Ecu, CAR, DBC, ToyotaFlags, CarControllerP
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
+
+# dimpleliang: torque steering tests on the RAV4 (default off; each needs a car restart after the file is created or removed)
+TORQUE_EXT_FILE = '/data/ars510_torque_ext'  # torque cap 1500..2000, see carcontroller
+LAT_ACCEL_FACTOR_FILE = '/data/ars510_lat_accel_factor'  # torque gain: lateral-accel factor 1.4..1.9
 
 SteerControlType = structs.CarParams.SteerControlType
 
@@ -47,6 +52,16 @@ class CarInterface(CarInterfaceBase):
     else:
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
+      # dimpleliang: torque gain test (RAV4 only, needs a car restart). The file holds the lateral-acceleration factor (m/s^2 of
+      # lateral accel at full torque; stock 1.9 for the RAV4 2022 tune), clamped 1.4..1.9. A lower value asks for more torque for the
+      # same curve, so the wheel is turned harder before the 1500 cap is reached; the cap itself is not changed by this. Remove the
+      # file to go back. Live torque learning (torqued), when on, may still move the value online.
+      if candidate in (CAR.TOYOTA_RAV4_TSS2_2022, CAR.TOYOTA_RAV4_TSS2_2023) and os.path.exists(LAT_ACCEL_FACTOR_FILE):
+        try:
+          with open(LAT_ACCEL_FACTOR_FILE) as f:
+            ret.lateralTuning.torque.latAccelFactor = min(max(float(f.read().strip()), 1.4), 1.9)
+        except Exception:
+          pass
       ret.steerActuatorDelay = 0.12  # Default delay, Prius has larger delay
       ret.steerLimitTimer = 0.4
 
@@ -130,6 +145,10 @@ class CarInterface(CarInterfaceBase):
                      car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release_sp: bool, docs: bool) -> structs.CarParamsSP:
     if candidate in UNSUPPORTED_DSU_CAR:
       ret.safetyParam |= ToyotaSafetyFlagsSP.UNSUPPORTED_DSU
+    # dimpleliang: EPS torque limit test, RAV4 on torque (LKA) control only, needs a car restart (see carcontroller.TORQUE_EXT_FILE)
+    if candidate in (CAR.TOYOTA_RAV4_TSS2_2022, CAR.TOYOTA_RAV4_TSS2_2023) and not (stock_cp.flags & ToyotaFlags.ANGLE_CONTROL) \
+       and os.path.exists(TORQUE_EXT_FILE):
+      ret.safetyParam |= ToyotaSafetyFlagsSP.TORQUE_EXT
 
     # Detect smartDSU, which intercepts ACC_CMD from the DSU (or radar) allowing openpilot to send it
     # 0x2AA is sent by a similar device which intercepts the radar instead of DSU on NO_DSU_CARs

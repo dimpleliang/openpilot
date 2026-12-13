@@ -25,3 +25,4 @@ class ToyotaSafetyFlagsSP:
   DEFAULT = 0
   UNSUPPORTED_DSU = 1
   GAS_INTERCEPTOR = 2
+  TORQUE_EXT = 4  # dimpleliang: EPS torque limit test (panda max_torque 1500 -> 2000), see carcontroller.TORQUE_EXT_FILE

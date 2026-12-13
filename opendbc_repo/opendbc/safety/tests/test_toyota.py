@@ -214,6 +214,22 @@ class TestToyotaSafetyTorque(TestToyotaSafetyBase, common.MotorTorqueSteeringSaf
     super().setUp()
     self.safety.set_current_safety_param_sp(self.SAFETY_PARAM_SP)
 @parameterized_class(UNSUPPORTED_DSU)
+class TestToyotaSafetyTorqueExt(TestToyotaSafetyTorque):
+  # dimpleliang: the SP flag TORQUE_EXT raises only max_torque (1500 -> 2000); rate, real-time and error limits stay
+  MAX_TORQUE_LOOKUP = [0], [2000]
+
+  @classmethod
+  def setUpClass(cls):
+    pass
+
+  def setUp(self):
+    super().setUp()
+    self.safety.set_current_safety_param_sp(self.SAFETY_PARAM_SP | ToyotaSafetyFlagsSP.TORQUE_EXT)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.toyota, self.SAFETY_PARAM)
+    self.safety.init_tests()
+
+
+@parameterized_class(UNSUPPORTED_DSU)
 class TestToyotaSafetyTorqueGasInterceptor(TestToyotaSafetyGasInterceptorBase, TestToyotaSafetyTorque):
 
   @classmethod
