@@ -36,12 +36,22 @@ fi
   fi
   sha256sum -c "$root/installed.sha256" --quiet
 )
-ui=openpilot/selfdrive/ui/onroad/augmented_road_view.py
-if [[ "$(sha256sum "$ui" | cut -d' ' -f1)" != "f684316031805ab8a6aa5d2fca0b5d6116b180e3d8240c8339033ba3a28c196b" ]]; then
-  git apply --check "$root/bsm-ui.patch"
-  git apply "$root/bsm-ui.patch"
+if ! sha256sum -c "$root/taiwan.sha256" --quiet >/dev/null 2>&1; then
+  if ! git apply --reverse --check "$root/taiwan.patch" >/dev/null 2>&1; then
+    ui=openpilot/selfdrive/ui/onroad/augmented_road_view.py
+    if [[ "$(sha256sum "$ui" | cut -d' ' -f1)" != "f684316031805ab8a6aa5d2fca0b5d6116b180e3d8240c8339033ba3a28c196b" ]]; then
+      git apply --check "$root/bsm-ui.patch"
+      git apply "$root/bsm-ui.patch"
+    fi
+    echo 'f684316031805ab8a6aa5d2fca0b5d6116b180e3d8240c8339033ba3a28c196b  openpilot/selfdrive/ui/onroad/augmented_road_view.py' | sha256sum -c -
+    git apply --check "$root/taiwan.patch"
+    git apply "$root/taiwan.patch"
+  fi
+  mkdir -p openpilot/selfdrive/assets/sounds
+  cp "$root/twassets/freeway_sections.json.gz" openpilot/selfdrive/hwyalert/
+  cp "$root"/twassets/hwy_*.wav openpilot/selfdrive/assets/sounds/
 fi
-echo 'f684316031805ab8a6aa5d2fca0b5d6116b180e3d8240c8339033ba3a28c196b  openpilot/selfdrive/ui/onroad/augmented_road_view.py' | sha256sum -c -
+sha256sum -c "$root/taiwan.sha256" --quiet
 touch .git/ars510-ready
-echo "Launching openpilot 1.0 with ARS510 ACC and RAV4 BSM lab"
+echo "Launching openpilot 1.0 with ARS510 ACC and RAV4 BSM + Taiwan lab"
 exec ./launch_openpilot.sh
