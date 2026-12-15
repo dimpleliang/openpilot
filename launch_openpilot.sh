@@ -61,7 +61,12 @@ if ! sha256sum -c "$root/zh-tw.sha256" --quiet >/dev/null 2>&1; then
   git apply "$root/zh-tw.patch"
 fi
 sha256sum -c "$root/zh-tw.sha256" --quiet
-grep -vE '  openpilot/(system/ui/lib/application|selfdrive/ui/onroad/augmented_road_view)\.py$' "$root/taiwan.sha256" | sha256sum -c - --quiet
+grep -vE '  openpilot/common/params_keys\.h$|  openpilot/(system/ui/lib/application|selfdrive/ui/onroad/augmented_road_view)\.py$' "$root/taiwan.sha256" | sha256sum -c - --quiet
+if ! sha256sum -c "$root/vehicle.sha256" --quiet >/dev/null 2>&1; then
+  git apply --check "$root/vehicle.patch"
+  git apply "$root/vehicle.patch"
+fi
+sha256sum -c "$root/vehicle.sha256" --quiet
 touch .git/ars510-ready
 echo "Launching openpilot 1.0 with ARS510 ACC and RAV4 BSM + Taiwan lab"
 exec ./launch_openpilot.sh

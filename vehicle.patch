@@ -1,0 +1,542 @@
+diff --git a/opendbc_repo/opendbc/car/car_helpers.py b/opendbc_repo/opendbc/car/car_helpers.py
+index 319e124..013764c 100644
+--- a/opendbc_repo/opendbc/car/car_helpers.py
++++ b/opendbc_repo/opendbc/car/car_helpers.py
+@@ -149,9 +149,16 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
+ 
+ 
+ def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multiplexing: ObdCallback, alpha_long_allowed: bool,
+-            is_release: bool, cached_params: CarParamsT | None = None):
++            is_release: bool, cached_params: CarParamsT | None = None, selector=None):
+   candidate, fingerprints, vin, car_fw, source, exact_match = fingerprint(can_recv, can_send, set_obd_multiplexing, cached_params)
+ 
++  if selector is not None:
++    chosen = selector(candidate, car_fw, source)
++    if chosen is not None:
++      candidate = chosen
++      source = CarParams.FingerprintSource.fixed
++      exact_match = True
++
+   if candidate is None:
+     carlog.error({"event": "car doesn't match any fingerprints", "fingerprints": repr(fingerprints)})
+     candidate = "MOCK"
+diff --git a/openpilot/common/params_keys.h b/openpilot/common/params_keys.h
+index b57a9fe..44654e1 100644
+--- a/openpilot/common/params_keys.h
++++ b/openpilot/common/params_keys.h
+@@ -60,6 +60,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
+     {"IsEngaged", {PERSISTENT, BOOL}},
+     {"IsLdwEnabled", {PERSISTENT, BOOL}},
+     {"IsLiveStreaming", {CLEAR_ON_MANAGER_START | CLEAR_ON_IGNITION_ON, BOOL}},
++    {"VehicleSelection", {PERSISTENT, STRING}},
++    {"VehicleDetection", {PERSISTENT, STRING}},
+     {"TaiwanDefaultsApplied", {PERSISTENT, BOOL}},
+     {"IsMetric", {PERSISTENT, BOOL}},
+     {"IsOffroad", {CLEAR_ON_MANAGER_START, BOOL}},
+diff --git a/openpilot/selfdrive/car/card.py b/openpilot/selfdrive/car/card.py
+index cefc255..44f87de 100644
+--- a/openpilot/selfdrive/car/card.py
++++ b/openpilot/selfdrive/car/card.py
+@@ -20,6 +20,7 @@ from opendbc.car.car_helpers import get_car, interfaces
+ from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
+ from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
+ from openpilot.selfdrive.car.cruise import VCruiseHelper
++from openpilot.selfdrive.car.vehicle_selection import VehicleSelection
+ 
+ REPLAY = "REPLAY" in os.environ
+ 
+@@ -93,17 +94,19 @@ class Car:
+       alpha_long_allowed = self.params.get_bool("AlphaLongitudinalEnabled")
+ 
+       cached_params = None
+-      cached_params_raw = self.params.get("CarParamsCache")
++      selection = VehicleSelection(self.params)
++      cached_params_raw = None if selection.request else self.params.get("CarParamsCache")
+       if cached_params_raw is not None:
+         with car.CarParams.from_bytes(cached_params_raw) as _cached_params:
+           cached_params = _cached_params
+ 
+-      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params)
++      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params, selector=selection.choose)
+       self.RI = interfaces[self.CI.CP.carFingerprint].RadarInterface(self.CI.CP)
+       self.CP = self.CI.CP
+ 
+       # continue onto next fingerprinting step in pandad
+       self.params.put_bool("FirmwareQueryDone", True, block=True)
++      selection.report(self.CP)
+     else:
+       assert RI is not None
+       self.CI, self.CP = CI, CI.CP
+diff --git a/openpilot/selfdrive/car/vehicle_selection.py b/openpilot/selfdrive/car/vehicle_selection.py
+new file mode 100644
+index 0000000..eb349b9
+--- /dev/null
++++ b/openpilot/selfdrive/car/vehicle_selection.py
+@@ -0,0 +1,47 @@
++"""Record the unmodified fingerprint separately from a firmware-verified selection."""
++import json
++import os
++from opendbc.car.fingerprints import FW_VERSIONS
++from opendbc.car.fw_versions import build_fw_dict, match_fw_to_car_exact, MODEL_TO_BRAND
++from opendbc.car.structs import CarParams
++
++
++class VehicleSelection:
++  def __init__(self, params):
++    self.params = params
++    self.request = params.get("VehicleSelection") or ""
++    if self.request == "AUTO":
++      self.request = ""
++    self.status = "auto"
++    self.auto = ""
++
++  def choose(self, candidate, fw, source):
++    if source == CarParams.FingerprintSource.fixed or os.getenv("FINGERPRINT"):
++      self.status = "external"
++      return None
++    self.auto = str(candidate or "")
++    if not self.request:
++      return None
++    self.status = "rejected"
++    if self.request not in FW_VERSIONS or not fw or (candidate and candidate != self.request):
++      return None
++    brand = MODEL_TO_BRAND[self.request]
++    live = build_fw_dict(fw, filter_brand=brand)
++    exact = match_fw_to_car_exact(live, match_brand=brand, log=False)
++    if self.request not in exact:
++      return None
++    # Do not resolve ambiguity between different RAV4 steering generations.
++    if {'TOYOTA_RAV4_TSS2_2022', 'TOYOTA_RAV4_TSS2_2023'} <= exact:
++      return None
++    eps = [(key[1:], versions) for key, versions in FW_VERSIONS[self.request].items() if key[0] == CarParams.Ecu.eps]
++    if not eps or not all(live.get(addr) and live[addr].issubset(versions) for addr, versions in eps):
++      return None
++    self.status = "manual"
++    return self.request
++
++  def report(self, cp):
++    eps = next((v.fwVersion for v in cp.carFw if v.ecu == CarParams.Ecu.eps and not v.logging), b"")
++    part = ''.join(chr(b) for b in eps.split(b'\x00')[0] if 32 <= b < 127)[:18]
++    info = dict(auto=self.auto, request=self.request, status=self.status, active=cp.carFingerprint,
++                steering=str(cp.steerControlType), eps=part)
++    self.params.put("VehicleDetection", json.dumps(info), block=True)
+diff --git a/openpilot/selfdrive/ui/layouts/settings/developer.py b/openpilot/selfdrive/ui/layouts/settings/developer.py
+index 8e73382..e5710b9 100644
+--- a/openpilot/selfdrive/ui/layouts/settings/developer.py
++++ b/openpilot/selfdrive/ui/layouts/settings/developer.py
+@@ -1,4 +1,6 @@
++import time
+ from openpilot.common.params import Params
++from openpilot.selfdrive.ui.layouts.settings.vehicle_picker import VehiclePicker
+ from openpilot.selfdrive.ui.widgets.ssh_key import ssh_key_item
+ from openpilot.selfdrive.ui.ui_state import ui_state
+ from openpilot.system.ui.widgets import Widget
+@@ -90,7 +92,9 @@ class DeveloperLayout(Widget):
+     )
+     self._on_enable_ui_debug(self._params.get_bool("ShowDebugInfo"))
+ 
++    self._picker = VehiclePicker(self._params)
+     self._scroller = Scroller([
++      *self._picker.items,
+       self._adb_toggle,
+       self._ssh_toggle,
+       self._ssh_keys,
+@@ -105,6 +109,8 @@ class DeveloperLayout(Widget):
+     ui_state.add_offroad_transition_callback(self._update_toggles)
+ 
+   def _render(self, rect):
++    if time.monotonic() >= self._picker.next_read:
++      self._picker.refresh()
+     self._scroller.render(rect)
+ 
+   def show_event(self):
+@@ -114,6 +120,7 @@ class DeveloperLayout(Widget):
+ 
+   def _update_toggles(self):
+     ui_state.update_params()
++    self._picker.refresh()
+ 
+     # Hide non-release toggles on release builds
+     # TODO: we can do an onroad cycle, but alpha long toggle requires a deinit function to re-enable radar and not fault
+diff --git a/openpilot/selfdrive/ui/layouts/settings/vehicle_models.py b/openpilot/selfdrive/ui/layouts/settings/vehicle_models.py
+new file mode 100644
+index 0000000..bab6ff6
+--- /dev/null
++++ b/openpilot/selfdrive/ui/layouts/settings/vehicle_models.py
+@@ -0,0 +1,278 @@
++# Documented platforms with EPS firmware in the pinned opendbc.
++MODELS = {'Acura': {'ADX 2025-26': 'ACURA_ADX', 'MDX 2022-24': 'ACURA_MDX_4G', 'RDX 2019-21': 'ACURA_RDX_3G'},
++ 'Audi': {'A3 2014-19': 'AUDI_A3_MK3',
++          'A3 Sportback e-tron 2017-18': 'AUDI_A3_MK3',
++          'Q2 2018': 'AUDI_Q2_MK1',
++          'Q3 2019-24': 'AUDI_Q3_MK2',
++          'Q5 2013-17': 'AUDI_Q5_MK1',
++          'RS3 2018': 'AUDI_A3_MK3',
++          'S3 2015-17': 'AUDI_A3_MK3'},
++ 'CUPRA': {'Ateca 2018-23': 'SEAT_ATECA_MK1'},
++ 'Chrysler': {'Pacifica 2017-18': 'CHRYSLER_PACIFICA_2018',
++              'Pacifica 2019-20': 'CHRYSLER_PACIFICA_2020',
++              'Pacifica 2021-23': 'CHRYSLER_PACIFICA_2020',
++              'Pacifica Hybrid 2017-18': 'CHRYSLER_PACIFICA_2018_HYBRID',
++              'Pacifica Hybrid 2019-25': 'CHRYSLER_PACIFICA_2019_HYBRID'},
++ 'Dodge': {'Durango 2020-21': 'DODGE_DURANGO'},
++ 'Ford': {'Bronco Sport 2021-24': 'FORD_BRONCO_SPORT_MK1',
++          'Escape 2020-22': 'FORD_ESCAPE_MK4',
++          'Escape 2023-24': 'FORD_ESCAPE_MK4_5',
++          'Escape Hybrid 2020-22': 'FORD_ESCAPE_MK4',
++          'Escape Hybrid 2023-24': 'FORD_ESCAPE_MK4_5',
++          'Escape Plug-in Hybrid 2020-22': 'FORD_ESCAPE_MK4',
++          'Escape Plug-in Hybrid 2023-24': 'FORD_ESCAPE_MK4_5',
++          'Expedition 2022-24': 'FORD_EXPEDITION_MK4',
++          'Explorer 2020-24': 'FORD_EXPLORER_MK6',
++          'Explorer Hybrid 2020-24': 'FORD_EXPLORER_MK6',
++          'F-150 2021-23': 'FORD_F_150_MK14',
++          'F-150 Hybrid 2021-23': 'FORD_F_150_MK14',
++          'Focus 2018-22': 'FORD_FOCUS_MK4',
++          'Focus Hybrid 2018-22': 'FORD_FOCUS_MK4',
++          'Kuga 2020-23': 'FORD_ESCAPE_MK4',
++          'Kuga Hybrid 2020-23': 'FORD_ESCAPE_MK4',
++          'Kuga Hybrid 2024': 'FORD_ESCAPE_MK4_5',
++          'Kuga Plug-in Hybrid 2020-23': 'FORD_ESCAPE_MK4',
++          'Kuga Plug-in Hybrid 2024': 'FORD_ESCAPE_MK4_5',
++          'Maverick 2022': 'FORD_MAVERICK_MK1',
++          'Maverick 2023-24': 'FORD_MAVERICK_MK1',
++          'Maverick Hybrid 2022': 'FORD_MAVERICK_MK1',
++          'Maverick Hybrid 2023-24': 'FORD_MAVERICK_MK1',
++          'Mustang Mach-E 2021-24': 'FORD_MUSTANG_MACH_E_MK1',
++          'Ranger 2024': 'FORD_RANGER_MK2'},
++ 'Genesis': {'G70 2018': 'GENESIS_G70', 'G70 2019-21': 'GENESIS_G70_2020', 'G70 2022-23': 'GENESIS_G70_2020'},
++ 'Honda': {'Accord 2018-22': 'HONDA_ACCORD',
++           'Accord Hybrid 2018-22': 'HONDA_ACCORD',
++           'CR-V 2017-22': 'HONDA_CRV_5G',
++           'CR-V Hybrid 2017-22': 'HONDA_CRV_HYBRID',
++           'City (Brazil only) 2023': 'HONDA_CITY_7G',
++           'Civic 2016-18': 'HONDA_CIVIC',
++           'Civic 2019-21': 'HONDA_CIVIC_BOSCH',
++           'Civic 2022-26': 'HONDA_CIVIC_2022',
++           'Civic Hatchback 2017-18': 'HONDA_CIVIC_BOSCH',
++           'Civic Hatchback 2019-21': 'HONDA_CIVIC_BOSCH',
++           'Civic Hatchback 2022-26': 'HONDA_CIVIC_2022',
++           'Civic Hatchback Hybrid (Europe only) 2023': 'HONDA_CIVIC_2022',
++           'Civic Hatchback Hybrid 2025-26': 'HONDA_CIVIC_2022',
++           'Civic Hybrid 2025-26': 'HONDA_CIVIC_2022',
++           'Fit 2018-20': 'HONDA_FIT',
++           'Freed 2020': 'HONDA_FREED',
++           'HR-V 2019-22': 'HONDA_HRV',
++           'HR-V 2023-27': 'HONDA_HRV_3G',
++           'Insight 2019-22': 'HONDA_INSIGHT',
++           'Inspire 2018': 'HONDA_ACCORD',
++           'N-Box 2018': 'HONDA_NBOX_2G',
++           'Odyssey (Singapore) 2021': 'HONDA_ODYSSEY_TWN',
++           'Odyssey (Taiwan) 2018-19': 'HONDA_ODYSSEY_TWN',
++           'Odyssey 2018-20': 'HONDA_ODYSSEY',
++           'Odyssey 2021-26': 'HONDA_ODYSSEY_5G_MMR',
++           'Passport 2019-25': 'HONDA_PILOT',
++           'Pilot 2016-22': 'HONDA_PILOT',
++           'Prelude 2026': 'HONDA_PRELUDE_6G',
++           'Ridgeline 2017-26': 'HONDA_RIDGELINE',
++           'e 2020': 'HONDA_E'},
++ 'Hyundai': {'Azera 2022': 'HYUNDAI_AZERA_6TH_GEN',
++             'Azera Hybrid 2019': 'HYUNDAI_AZERA_HEV_6TH_GEN',
++             'Azera Hybrid 2020': 'HYUNDAI_AZERA_HEV_6TH_GEN',
++             'Custin 2023': 'HYUNDAI_CUSTIN_1ST_GEN',
++             'Elantra 2021-23': 'HYUNDAI_ELANTRA_2021',
++             'Elantra GT 2017-20': 'HYUNDAI_ELANTRA_GT_I30',
++             'Elantra Hybrid 2021-23': 'HYUNDAI_ELANTRA_HEV_2021',
++             'Ioniq Electric 2019': 'HYUNDAI_IONIQ_EV_LTD',
++             'Ioniq Electric 2020': 'HYUNDAI_IONIQ_EV_2020',
++             'Ioniq Hybrid 2017-19': 'HYUNDAI_IONIQ',
++             'Ioniq Hybrid 2020-22': 'HYUNDAI_IONIQ_HEV_2022',
++             'Ioniq Plug-in Hybrid 2019': 'HYUNDAI_IONIQ_PHEV_2019',
++             'Ioniq Plug-in Hybrid 2020-22': 'HYUNDAI_IONIQ_PHEV',
++             'Kona 2020': 'HYUNDAI_KONA',
++             'Kona 2022-23': 'HYUNDAI_KONA_2022',
++             'Kona Electric 2018-21': 'HYUNDAI_KONA_EV',
++             'Kona Electric 2022-23': 'HYUNDAI_KONA_EV_2022',
++             'Kona Hybrid 2020': 'HYUNDAI_KONA_HEV',
++             'Nexo 2021': 'HYUNDAI_NEXO_1ST_GEN',
++             'Palisade 2020-22': 'HYUNDAI_PALISADE',
++             'Santa Fe 2019-20': 'HYUNDAI_SANTA_FE',
++             'Santa Fe 2021-23': 'HYUNDAI_SANTA_FE_2022',
++             'Santa Fe Hybrid 2022-23': 'HYUNDAI_SANTA_FE_HEV_2022',
++             'Santa Fe Plug-in Hybrid 2022-23': 'HYUNDAI_SANTA_FE_PHEV_2022',
++             'Sonata 2020-23': 'HYUNDAI_SONATA',
++             'Sonata Hybrid 2020-23': 'HYUNDAI_SONATA_HYBRID',
++             'Veloster 2019-20': 'HYUNDAI_VELOSTER',
++             'i30 2017-19': 'HYUNDAI_ELANTRA_GT_I30'},
++ 'Jeep': {'Cherokee 2019-23': 'JEEP_CHEROKEE_5TH_GEN',
++          'Grand Cherokee 2016-18': 'JEEP_GRAND_CHEROKEE',
++          'Grand Cherokee 2019-21': 'JEEP_GRAND_CHEROKEE_2019'},
++ 'Kia': {'Ceed 2019-21': 'KIA_CEED',
++         'Ceed Plug-in Hybrid 2021': 'KIA_CEED_PHEV',
++         'Forte 2019-21': 'KIA_FORTE',
++         'Forte 2022-23': 'KIA_FORTE',
++         'K5 2021-24': 'KIA_K5_2021',
++         'K5 Hybrid 2020-22': 'KIA_K5_HEV_2020',
++         'Niro EV 2019': 'KIA_NIRO_EV',
++         'Niro EV 2020': 'KIA_NIRO_EV',
++         'Niro EV 2021': 'KIA_NIRO_EV',
++         'Niro EV 2022': 'KIA_NIRO_EV',
++         'Niro Hybrid 2018': 'KIA_NIRO_PHEV',
++         'Niro Hybrid 2021': 'KIA_NIRO_HEV_2021',
++         'Niro Hybrid 2022': 'KIA_NIRO_HEV_2021',
++         'Niro Plug-in Hybrid 2018-19': 'KIA_NIRO_PHEV',
++         'Niro Plug-in Hybrid 2020': 'KIA_NIRO_PHEV',
++         'Niro Plug-in Hybrid 2021': 'KIA_NIRO_PHEV_2022',
++         'Niro Plug-in Hybrid 2022': 'KIA_NIRO_PHEV_2022',
++         'Seltos 2021': 'KIA_SELTOS',
++         'Stinger 2018-20': 'KIA_STINGER',
++         'Stinger 2022-23': 'KIA_STINGER_2022',
++         'Telluride 2020-22': 'HYUNDAI_PALISADE'},
++ 'Lexus': {'ES 2017-18': 'LEXUS_ES',
++           'ES 2019-25': 'LEXUS_ES_TSS2',
++           'ES Hybrid 2017-18': 'LEXUS_ES',
++           'ES Hybrid 2019-25': 'LEXUS_ES_TSS2',
++           'GS F 2016': 'LEXUS_GS_F',
++           'IS 2017-19': 'LEXUS_IS',
++           'IS 2022-24': 'LEXUS_IS_TSS2',
++           'LC 2024-25': 'LEXUS_LC_TSS2',
++           'LS 2018': 'LEXUS_LS',
++           'NX 2018-19': 'LEXUS_NX',
++           'NX 2020-21': 'LEXUS_NX_TSS2',
++           'NX Hybrid 2018-19': 'LEXUS_NX',
++           'NX Hybrid 2020-21': 'LEXUS_NX_TSS2',
++           'RC 2018-20': 'LEXUS_RC',
++           'RC 2023': 'LEXUS_RC_TSS2',
++           'RX 2016': 'LEXUS_RX',
++           'RX 2017-19': 'LEXUS_RX',
++           'RX 2020-22': 'LEXUS_RX_TSS2',
++           'RX Hybrid 2016': 'LEXUS_RX',
++           'RX Hybrid 2017-19': 'LEXUS_RX',
++           'RX Hybrid 2020-22': 'LEXUS_RX_TSS2',
++           'UX Hybrid 2019-24': 'TOYOTA_COROLLA_TSS2'},
++ 'Lincoln': {'Aviator 2020-24': 'FORD_EXPLORER_MK6', 'Aviator Plug-in Hybrid 2020-24': 'FORD_EXPLORER_MK6'},
++ 'MAN': {'TGE 2017-24': 'VOLKSWAGEN_CRAFTER_MK2', 'eTGE 2020-24': 'VOLKSWAGEN_CRAFTER_MK2'},
++ 'MG': {'5 EV 2021': 'MG_5_EV'},
++ 'Mazda': {'3 2017-18': 'MAZDA_3',
++           '6 2017-20': 'MAZDA_6',
++           'CX-5 2017-21': 'MAZDA_CX5',
++           'CX-5 2022-25': 'MAZDA_CX5_2022',
++           'CX-9 2016-20': 'MAZDA_CX9',
++           'CX-9 2021-23': 'MAZDA_CX9_2021'},
++ 'Nissan': {'Altima 2019-24': 'NISSAN_ALTIMA', 'Leaf 2018-23': 'NISSAN_LEAF', 'X-Trail 2017': 'NISSAN_XTRAIL'},
++ 'Porsche': {'Macan 2017-24': 'PORSCHE_MACAN_MK1'},
++ 'Ram': {'1500 2019-24': 'RAM_1500_5TH_GEN', '2500 2020-24': 'RAM_HD_5TH_GEN', '3500 2019-22': 'RAM_HD_5TH_GEN'},
++ 'Rivian': {'R1S 2022-24': 'RIVIAN_R1', 'R1T 2022-24': 'RIVIAN_R1'},
++ 'SEAT': {'Ateca 2016-23': 'SEAT_ATECA_MK1', 'Leon 2014-20': 'SEAT_ATECA_MK1'},
++ 'Skoda': {'Fabia 2022-23': 'SKODA_FABIA_MK4',
++           'Kamiq 2021-23': 'SKODA_KAMIQ_MK1',
++           'Karoq 2019-23': 'SKODA_KAROQ_MK1',
++           'Kodiaq 2017-23': 'SKODA_KODIAQ_MK1',
++           'Octavia 2015-19': 'SKODA_OCTAVIA_MK3',
++           'Octavia RS 2016': 'SKODA_OCTAVIA_MK3',
++           'Octavia Scout 2017-19': 'SKODA_OCTAVIA_MK3',
++           'Scala 2020-23': 'SKODA_KAMIQ_MK1',
++           'Superb 2015-22': 'SKODA_SUPERB_MK3'},
++ 'Subaru': {'Ascent 2019-21': 'SUBARU_ASCENT',
++            'Ascent 2023': 'SUBARU_ASCENT_2023',
++            'Crosstrek 2018-19': 'SUBARU_IMPREZA',
++            'Crosstrek 2020-23': 'SUBARU_IMPREZA_2020',
++            'Crosstrek Hybrid 2020': 'SUBARU_CROSSTREK_HYBRID',
++            'Forester 2017-18': 'SUBARU_FORESTER_PREGLOBAL',
++            'Forester 2019-21': 'SUBARU_FORESTER',
++            'Forester 2022-24': 'SUBARU_FORESTER_2022',
++            'Forester Hybrid 2020': 'SUBARU_FORESTER_HYBRID',
++            'Impreza 2017-19': 'SUBARU_IMPREZA',
++            'Impreza 2020-22': 'SUBARU_IMPREZA_2020',
++            'Legacy 2015-18': 'SUBARU_LEGACY_PREGLOBAL',
++            'Legacy 2020-22': 'SUBARU_LEGACY',
++            'Outback 2015-17': 'SUBARU_OUTBACK_PREGLOBAL',
++            'Outback 2018-19': 'SUBARU_OUTBACK_PREGLOBAL_2018',
++            'Outback 2020-22': 'SUBARU_OUTBACK',
++            'Outback 2023': 'SUBARU_OUTBACK_2023',
++            'XV 2018-19': 'SUBARU_IMPREZA',
++            'XV 2020-21': 'SUBARU_IMPREZA_2020'},
++ 'Tesla': {'Model 3 (with HW2.5) 2019': 'TESLA_MODEL_3',
++           'Model 3 (with HW3) 2019-23': 'TESLA_MODEL_3',
++           'Model 3 (with HW4) 2024-25': 'TESLA_MODEL_3',
++           'Model X (with HW4) 2024': 'TESLA_MODEL_X',
++           'Model Y (with HW3) 2020-24': 'TESLA_MODEL_Y',
++           'Model Y (with HW4) 2023-25': 'TESLA_MODEL_Y'},
++ 'Toyota': {'Alphard 2019-20': 'TOYOTA_ALPHARD_TSS2',
++            'Alphard Hybrid 2021': 'TOYOTA_ALPHARD_TSS2',
++            'Avalon 2016': 'TOYOTA_AVALON',
++            'Avalon 2017-18': 'TOYOTA_AVALON',
++            'Avalon 2019-21': 'TOYOTA_AVALON_2019',
++            'Avalon 2022': 'TOYOTA_AVALON_TSS2',
++            'Avalon Hybrid 2019-21': 'TOYOTA_AVALON_2019',
++            'Avalon Hybrid 2022': 'TOYOTA_AVALON_TSS2',
++            'C-HR 2017-20': 'TOYOTA_CHR',
++            'C-HR 2021': 'TOYOTA_CHR_TSS2',
++            'C-HR Hybrid 2017-20': 'TOYOTA_CHR',
++            'C-HR Hybrid 2021-22': 'TOYOTA_CHR_TSS2',
++            'Camry 2018-20': 'TOYOTA_CAMRY',
++            'Camry 2021-24': 'TOYOTA_CAMRY_TSS2',
++            'Camry Hybrid 2018-20': 'TOYOTA_CAMRY',
++            'Camry Hybrid 2021-24': 'TOYOTA_CAMRY_TSS2',
++            'Corolla 2017-19': 'TOYOTA_COROLLA',
++            'Corolla 2020-22': 'TOYOTA_COROLLA_TSS2',
++            'Corolla Cross (Non-US only) 2020-23': 'TOYOTA_COROLLA_TSS2',
++            'Corolla Cross Hybrid (Non-US only) 2020-22': 'TOYOTA_COROLLA_TSS2',
++            'Corolla Hatchback 2019-22': 'TOYOTA_COROLLA_TSS2',
++            'Corolla Hybrid (South America only) 2020-23': 'TOYOTA_COROLLA_TSS2',
++            'Corolla Hybrid 2020-22': 'TOYOTA_COROLLA_TSS2',
++            'Highlander 2017-19': 'TOYOTA_HIGHLANDER',
++            'Highlander 2020-23': 'TOYOTA_HIGHLANDER_TSS2',
++            'Highlander Hybrid 2017-19': 'TOYOTA_HIGHLANDER',
++            'Highlander Hybrid 2020-23': 'TOYOTA_HIGHLANDER_TSS2',
++            'Mirai 2021': 'TOYOTA_MIRAI',
++            'Prius 2016': 'TOYOTA_PRIUS',
++            'Prius 2017-20': 'TOYOTA_PRIUS',
++            'Prius 2021-22': 'TOYOTA_PRIUS_TSS2',
++            'Prius Prime 2017-20': 'TOYOTA_PRIUS',
++            'Prius Prime 2021-22': 'TOYOTA_PRIUS_TSS2',
++            'RAV4 2016': 'TOYOTA_RAV4',
++            'RAV4 2017-18': 'TOYOTA_RAV4',
++            'RAV4 2019-21': 'TOYOTA_RAV4_TSS2',
++            'RAV4 2022  (Torque)': 'TOYOTA_RAV4_TSS2_2022',
++            'RAV4 2023-25  (Angle)': 'TOYOTA_RAV4_TSS2_2023',
++            'RAV4 Hybrid 2016': 'TOYOTA_RAV4H',
++            'RAV4 Hybrid 2017-18': 'TOYOTA_RAV4H',
++            'RAV4 Hybrid 2019-21': 'TOYOTA_RAV4_TSS2',
++            'RAV4 Hybrid 2022  (Torque)': 'TOYOTA_RAV4_TSS2_2022',
++            'RAV4 Hybrid 2023-25  (Angle)': 'TOYOTA_RAV4_TSS2_2023',
++            'RAV4 Prime 2021-23': 'TOYOTA_RAV4_PRIME',
++            'Sienna 2018-20': 'TOYOTA_SIENNA',
++            'Sienna 2021-26': 'TOYOTA_SIENNA_4TH_GEN',
++            'Yaris (Non-US only) 2020, 2023': 'TOYOTA_YARIS'},
++ 'Volkswagen': {'Arteon 2018-23': 'VOLKSWAGEN_ARTEON_MK1',
++                'Arteon R 2020-23': 'VOLKSWAGEN_ARTEON_MK1',
++                'Arteon Shooting Brake 2020-23': 'VOLKSWAGEN_ARTEON_MK1',
++                'Arteon eHybrid 2020-23': 'VOLKSWAGEN_ARTEON_MK1',
++                'Atlas 2018-23': 'VOLKSWAGEN_ATLAS_MK1',
++                'Atlas Cross Sport 2020-22': 'VOLKSWAGEN_ATLAS_MK1',
++                'CC 2018-22': 'VOLKSWAGEN_ARTEON_MK1',
++                'California 2021-23': 'VOLKSWAGEN_TRANSPORTER_T61',
++                'Caravelle 2020': 'VOLKSWAGEN_TRANSPORTER_T61',
++                'Crafter 2017-24': 'VOLKSWAGEN_CRAFTER_MK2',
++                'Golf 2015-20': 'VOLKSWAGEN_GOLF_MK7',
++                'Golf Alltrack 2015-19': 'VOLKSWAGEN_GOLF_MK7',
++                'Golf GTD 2015-20': 'VOLKSWAGEN_GOLF_MK7',
++                'Golf GTE 2015-20': 'VOLKSWAGEN_GOLF_MK7',
++                'Golf GTI 2015-21': 'VOLKSWAGEN_GOLF_MK7',
++                'Golf R 2015-19': 'VOLKSWAGEN_GOLF_MK7',
++                'Golf SportsVan 2015-20': 'VOLKSWAGEN_GOLF_MK7',
++                'Grand California 2019-24': 'VOLKSWAGEN_CRAFTER_MK2',
++                'ID.4 2021-23': 'VOLKSWAGEN_ID4_MK1',
++                'Jetta 2019-23': 'VOLKSWAGEN_JETTA_MK7',
++                'Jetta GLI 2021-23': 'VOLKSWAGEN_JETTA_MK7',
++                'Passat 2015-22': 'VOLKSWAGEN_PASSAT_MK8',
++                'Passat Alltrack 2015-22': 'VOLKSWAGEN_PASSAT_MK8',
++                'Passat GTE 2015-22': 'VOLKSWAGEN_PASSAT_MK8',
++                'Polo 2018-23': 'VOLKSWAGEN_POLO_MK6',
++                'Polo GTI 2018-23': 'VOLKSWAGEN_POLO_MK6',
++                'T-Cross 2021': 'VOLKSWAGEN_TCROSS_MK1',
++                'T-Roc 2018-23': 'VOLKSWAGEN_TROC_MK1',
++                'Taos 2022-24': 'VOLKSWAGEN_TAOS_MK1',
++                'Teramont 2018-22': 'VOLKSWAGEN_ATLAS_MK1',
++                'Teramont Cross Sport 2021-22': 'VOLKSWAGEN_ATLAS_MK1',
++                'Teramont X 2021-22': 'VOLKSWAGEN_ATLAS_MK1',
++                'Tiguan 2018-24': 'VOLKSWAGEN_TIGUAN_MK2',
++                'Tiguan eHybrid 2021-23': 'VOLKSWAGEN_TIGUAN_MK2',
++                'Touran 2016-23': 'VOLKSWAGEN_TOURAN_MK2',
++                'e-Crafter 2018-24': 'VOLKSWAGEN_CRAFTER_MK2',
++                'e-Golf 2014-20': 'VOLKSWAGEN_GOLF_MK7'}}
+diff --git a/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py b/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py
+new file mode 100644
+index 0000000..145eb6d
+--- /dev/null
++++ b/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py
+@@ -0,0 +1,92 @@
++"""Brand and platform picker for the 3X developer settings."""
++import json
++import time
++from openpilot.selfdrive.ui.ui_state import ui_state
++from openpilot.selfdrive.ui.layouts.settings.vehicle_models import MODELS
++from openpilot.system.ui.lib.application import gui_app
++from openpilot.system.ui.lib.multilang import multilang, tr
++from openpilot.system.ui.widgets import DialogResult
++from openpilot.system.ui.widgets.list_view import button_item, text_item
++from openpilot.system.ui.widgets.option_dialog import MultiOptionDialog
++
++LABELS = {}
++for make, models in MODELS.items():
++  for name, platform in models.items():
++    LABELS.setdefault(platform, make + " " + name.split("  (")[0])
++LABELS.update(TOYOTA_RAV4_TSS2_2022="Toyota RAV4 2022", TOYOTA_RAV4_TSS2_2023="Toyota RAV4 2023-25")
++
++
++def local(zh, en):
++  return zh if multilang.language == "zh-CHT" else en
++
++
++def label(key):
++  if not key or key == "MOCK":
++    return local("未確認", "Unknown")
++  return LABELS.get(key, key)[:36]
++
++
++class VehiclePicker:
++  def __init__(self, params):
++    self.params = params
++    self.refresh()
++    self.items = [
++      text_item(lambda: local("自動車型", "Auto detected"), lambda: label(self.info.get("auto"))),
++      button_item(lambda: local("手動選車", "Vehicle selection") + "  /  " + self.choice(),
++                  lambda: tr("Select"), callback=self.pick, enabled=ui_state.is_offroad),
++      text_item(lambda: local("使用車型", "Applied model"), lambda: label(self.info.get("active"))),
++      text_item(lambda: local("轉向模式", "Steering"), self.mode),
++      text_item(lambda: local("選車設定", "Selection status"), self.status),
++    ]
++
++  def refresh(self):
++    self.next_read = time.monotonic() + 1.
++    self.request = self.params.get("VehicleSelection") or ""
++    if self.request == "AUTO":
++      self.request = ""
++    try:
++      info = json.loads(self.params.get("VehicleDetection") or "{}")
++      self.info = info if isinstance(info, dict) else {}
++    except (ValueError, TypeError):
++      self.info = {}
++
++  def choice(self):
++    return label(self.request) if self.request else local("自動", "Automatic")
++
++  def mode(self):
++    if self.info.get("active") in (None, "", "MOCK"):
++      return "-"
++    return self.info.get("steering", "-").title() + "  /  EPS " + (self.info.get("eps") or "-")
++
++  def status(self):
++    if not self.info:
++      return local("待確認", "Pending")
++    if self.info.get("request") != self.request:
++      return local("下回啟用時確認", "Check next start")
++    states = {"rejected": ("未通過檢查 / 自動", "Mismatch / Automatic"), "manual": ("手動", "Manual"),
++              "external": ("指定車型", "External"), "auto": ("自動", "Automatic")}
++    return local(*states.get(self.info.get("status"), ("待確認", "Pending")))
++
++  def _dialog(self, choices, callback):
++    if not ui_state.is_offroad():
++      return
++    def done(result):
++      if result == DialogResult.CONFIRM and ui_state.is_offroad() and dialog.selection in choices:
++        callback(dialog.selection)
++    dialog = MultiOptionDialog(local("選取車款", "Select vehicle"), choices, callback=done)
++    gui_app.push_widget(dialog)
++
++  def pick(self):
++    auto = local("自動", "Automatic")
++    def brand_selected(make):
++      if make == auto:
++        self.save("")
++      else:
++        options = MODELS[make]
++        self._dialog(sorted(options, key=lambda n: (not n.startswith("RAV4"), n)), lambda n: self.save(options[n]))
++    self._dialog([auto, "Toyota", *sorted(set(MODELS) - {"Toyota"})], brand_selected)
++
++  def save(self, request):
++    if ui_state.is_offroad() and (not request or request in LABELS):
++      self.params.put("VehicleSelection", request or "AUTO", block=True)
++      self.refresh()
