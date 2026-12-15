@@ -1,0 +1,193 @@
+diff --git a/openpilot/selfdrive/car/ars_observer.py b/openpilot/selfdrive/car/ars_observer.py
+new file mode 100644
+index 0000000..c11e10d
+--- /dev/null
++++ b/openpilot/selfdrive/car/ars_observer.py
+@@ -0,0 +1,128 @@
++"""Read-only ARS510 object list. Never publishes on the openpilot message bus."""
++import json
++import math
++import os
++import time
++from pathlib import Path
++from logging.handlers import RotatingFileHandler
++import logging
++
++from opendbc.car.toyota.ars510.constants import RADAR_BUS, RADAR_FAULT_ADDR, ID80_ADDR
++from opendbc.car.toyota.ars510.interface import ALL_TRACKS_CONFIG, Ars510NativeRadarInterface
++from opendbc.car.toyota.ars510.support import RadarFaultFlag
++
++SCREEN = Path('/dev/shm/ars510_objects.json')
++DISABLE = Path('/data/ars510_observer_off')
++NO_LOG = Path('/data/ars510_log_off')
++LOG_DIR = Path('/data/ars510_observer')
++
++
++def new_logger(folder):
++  folder.mkdir(mode=0o700, parents=True, exist_ok=True)
++  writer = logging.Logger('ars510-local')
++  writer.addHandler(RotatingFileHandler(folder / 'tracks.jsonl', maxBytes=8*1024*1024, backupCount=3, encoding='utf8'))
++  return writer
++
++
++def sample(sm, t, points):
++  # Both coordinates use radar convention (metres ahead, left positive).
++  def age(service):
++    return round(t - sm.logMonoTime[service]*1e-9, 4)
++
++  def fresh(service):
++    return sm.valid[service] and sm.alive[service] and abs(age(service)) <= 0.15
++
++  vision = None
++  if fresh('modelV2'):
++    vision = [[round(p.x[0]-1.52, 2), round(-p.y[0], 2), round(p.prob, 3)]
++              for p in list(sm["modelV2"].leadsV3)[:2] if len(p.x) and len(p.y)]
++  fused = None
++  if fresh('radarState'):
++    rs = sm['radarState']
++    fused = [[round(p.dRel, 2), round(p.yRel, 2), bool(p.radar)] if p.present else None for p in (rs.leadOne, rs.leadTwo)]
++  acc = None
++  if fresh('radarTracks'):
++    acc = [[round(p.dRel, 2), round(p.yRel, 2)] for p in sm['radarTracks'].points]
++  return dict(t=round(t, 4), speed=round(sm['carState'].vEgo, 2), objects=points, vision=vision, fused=fused, acc=acc,
++              age=[age(k) for k in ('modelV2', 'radarState', 'radarTracks')])
++
++
++def decode(decoder, frames, t):
++  last = None
++  for f in frames:
++    if f.src == RADAR_BUS and f.address == ID80_ADDR:
++      packet = decoder.update_frame(t, f.src, f.address, bytes(f.dat))
++      if packet is not None:
++        last = packet
++  if last is None:
++    return None
++  return [[p['trackId'], round(p['dRel'], 2), round(p['yRel'], 2), round(p['vRel'], 2), p['age'],
++           p['existence_pct'], int(p['measured']), int(p['oncoming_flag'])]
++          for p in last['radarData']['points'] if all(math.isfinite(p[k]) for k in ('dRel', 'yRel', 'vRel'))]
++
++
++def visible(points):
++  candidates = [(d, y) for _, d, y, _, age, pct, measured, oncoming in points
++                if measured and not oncoming and age >= 20 and pct >= 90 and 5 <= d <= 120 and abs(y) <= 9]
++  return sorted(candidates)[:8]
++
++
++def main():
++  from openpilot.cereal import messaging
++  from openpilot.common.params import Params
++  from opendbc.car.structs import CarParams
++  from opendbc.car.toyota.ars510_radar_interface import is_ars510
++  from openpilot.common.swaglog import cloudlog
++  os.nice(10)
++  params = Params()
++  raw = params.get('CarParams', block=True)
++  with CarParams.from_bytes(raw) as cp:
++    supported = is_ars510(cp)
++  while not supported or DISABLE.exists():
++    time.sleep(2)
++  sock = messaging.sub_sock('can', timeout=100)
++  sm = messaging.SubMaster(['carState', 'modelV2', 'radarState', 'radarTracks'])
++  decoder = Ars510NativeRadarInterface(ALL_TRACKS_CONFIG)
++  fault = RadarFaultFlag()
++  log_enabled = not params.get_bool('DisableLogging')
++  writer = None
++  last_log = -1.
++  last_fault = -1.
++  temp = SCREEN.with_suffix('.tmp')
++  while True:
++    try:
++      packets = messaging.drain_sock(sock, wait_for_one=True)
++      sm.update(0)
++      if not packets or not sm.valid['carState'] or not sm.alive['carState'] or not sm['carState'].canValid or DISABLE.exists():
++        continue
++      points = None
++      for msg in packets:
++        t = msg.logMonoTime * 1e-9
++        if not msg.valid or abs(t - time.monotonic()) > 0.3:
++          continue
++        frames = [f for f in msg.can if f.src == RADAR_BUS and f.address in (ID80_ADDR, RADAR_FAULT_ADDR)]
++        for f in frames:
++          if f.address == RADAR_FAULT_ADDR:
++            fault.update(bytes(f.dat))
++            last_fault = t
++        decoder.set_ego_speed(sm['carState'].vEgo, t)
++        result = decode(decoder, frames, t)
++        if result is not None:
++          points, stamp = result, t
++      if points is None or fault.active or last_fault < 0 or t - last_fault > 0.5:
++        continue
++      temp.write_text(json.dumps([stamp, visible(points)]))
++      temp.replace(SCREEN)
++      if log_enabled and stamp - last_log >= 0.095 and not NO_LOG.exists():
++        last_log = stamp
++        if writer is None:
++          writer = new_logger(LOG_DIR)
++          writer.info(json.dumps(dict(session=time.time_ns())))
++        writer.info(json.dumps(sample(sm, stamp, points), separators=(',', ':'), allow_nan=False))
++    except Exception as err:
++      cloudlog.warning(f'ARS510 observer: {err}')
++      time.sleep(1)
++
++
++if __name__ == '__main__':
++  main()
+diff --git a/openpilot/selfdrive/ui/onroad/model_renderer.py b/openpilot/selfdrive/ui/onroad/model_renderer.py
+index ae05758..f72e560 100644
+--- a/openpilot/selfdrive/ui/onroad/model_renderer.py
++++ b/openpilot/selfdrive/ui/onroad/model_renderer.py
+@@ -1,3 +1,5 @@
++import json
++import time
+ import colorsys
+ import numpy as np
+ import raylib_nb as rl
+@@ -108,9 +110,36 @@ class ModelRenderer(Widget):
+     self._draw_lane_lines()
+     self._draw_path()
+ 
++    if sm.valid['modelV2'] and sm.alive['modelV2'] and sm.valid['carState'] and sm['carState'].canValid:
++      self._draw_radar_objects(rect)
+     if render_lead_indicator and radar_state:
+       self._draw_lead_indicator()
+ 
++  def _draw_radar_objects(self, rect):
++    path = self._path.raw_points
++    if not len(path):
++      return
++    try:
++      with open('/dev/shm/ars510_objects.json') as f:
++        stamp, points = json.load(f)
++      if not 0 <= time.monotonic() - stamp < 0.25:
++        return
++      for d, y in points[:8]:
++        z = float(np.interp(d, path[:, 0], path[:, 2]))
++        pt = self._map_to_screen(d, -y, z + self._path_offset_z)
++        if pt is None:
++          continue
++        x, bottom = map(float, pt)
++        cy = bottom - 26
++        if not (rect.x + 38 < x < rect.x + rect.width - 38 and rect.y + 80 < cy < rect.y + rect.height - 190):
++          continue
++        v = [rl.Vector2(x + dx, cy + dy) for dx, dy in ((0,-13),(13,0),(0,13),(-13,0),(0,-13))]
++        for width, color in ((7, rl.Color(5, 26, 33, 195)), (3, rl.Color(72, 224, 245, 255))):
++          for start, end in zip(v, v[1:]):
++            rl.draw_line_ex(start, end, width, color)
++    except (OSError, ValueError, TypeError, OverflowError):
++      return
++
+   def _update_raw_points(self, model):
+     """Update raw 3D points from model data"""
+     self._path.raw_points = np.array([model.position.x, model.position.y, model.position.z], dtype=np.float32).T
+diff --git a/openpilot/system/manager/process_config.py b/openpilot/system/manager/process_config.py
+index 660efb9..bad3b14 100644
+--- a/openpilot/system/manager/process_config.py
++++ b/openpilot/system/manager/process_config.py
+@@ -94,6 +94,7 @@ procs = [
+   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run),
+   PythonProcess("soundd", "openpilot.selfdrive.ui.soundd", driverview),
+   PythonProcess("hwyalertd", "openpilot.selfdrive.hwyalert.hwyalertd", only_onroad),
++  PythonProcess("ars_observer", "openpilot.selfdrive.car.ars_observer", only_onroad),
+   PythonProcess("locationd", "openpilot.selfdrive.locationd.locationd", only_onroad),
+   NativeProcess("_pandad", "openpilot/selfdrive/pandad", ["./pandad"], always_run, enabled=False),
+   PythonProcess("calibrationd", "openpilot.selfdrive.locationd.calibrationd", only_onroad),
