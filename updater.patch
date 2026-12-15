@@ -1,0 +1,128 @@
+diff --git a/openpilot/system/updated/updated.py b/openpilot/system/updated/updated.py
+index 1bf3516..d3e389b 100644
+--- a/openpilot/system/updated/updated.py
++++ b/openpilot/system/updated/updated.py
+@@ -12,7 +12,11 @@ import threading
+ from collections import defaultdict
+ from pathlib import Path
+ 
+-from openpilot.common.basedir import BASEDIR
++from openpilot.common.basedir import BASEDIR as RUNTIME_DIR
++
++# This distribution tracks its installer repo. runtime/ is a separate pinned checkout.
++BASEDIR = str(Path(RUNTIME_DIR).parent)
++ARS_BRANCH = "ars510-bsm"
+ from openpilot.common.params import Params
+ from openpilot.common.time_helpers import system_time_valid
+ from openpilot.common.markdown import parse_markdown
+@@ -194,11 +198,17 @@ def finalize_update() -> None:
+   try:
+     run(["git", "gc"], FINALIZED)
+     lfs = os.path.join(FINALIZED, "tools/lfs.sh")
+-    run([lfs, "prune"] if os.path.isfile(lfs) else ["git", "lfs", "prune"], FINALIZED)
++    if os.path.isfile(lfs):
++      run([lfs, "prune"], FINALIZED)
+     cloudlog.event("Done git cleanup", duration=time.monotonic() - t)
+   except subprocess.CalledProcessError:
+     cloudlog.exception(f"Failed git cleanup, took {time.monotonic() - t:.3f} s")
+ 
++  # Validate the staged package offline before making it installable.
++  if "--prepare-only" not in Path(FINALIZED, "launch_openpilot.sh").read_text():
++    raise RuntimeError("Incompatible installer package")
++  run(["bash", "./launch_openpilot.sh", "--prepare-only"], FINALIZED)
++  Path(FINALIZED, ".ars-parent").write_text(run(["git", "rev-parse", "HEAD"], BASEDIR).strip())
+   set_consistent_flag(True)
+   cloudlog.info("done finalizing overlay")
+ 
+@@ -208,7 +218,7 @@ def handle_agnos_update() -> None:
+ 
+   cur_version = HARDWARE.get_os_version()
+   updated_version = run(["bash", "-c", r"unset AGNOS_VERSION && source launch_env.sh && \
+-                          echo -n $AGNOS_VERSION"], OVERLAY_MERGED).strip()
++                          echo -n $AGNOS_VERSION"], os.path.join(OVERLAY_MERGED, "runtime")).strip()
+ 
+   cloudlog.info(f"AGNOS version check: {cur_version} vs {updated_version}")
+   if cur_version == updated_version:
+@@ -219,7 +229,7 @@ def handle_agnos_update() -> None:
+ 
+   cloudlog.info(f"Beginning background installation for AGNOS {updated_version}")
+ 
+-  manifest_path = os.path.join(OVERLAY_MERGED, "openpilot/system/hardware/comma/agnos.json")
++  manifest_path = os.path.join(OVERLAY_MERGED, "runtime", "openpilot/system/hardware/comma/agnos.json")
+   if not os.path.isfile(manifest_path):  # releases before the openpilot/ move
+     manifest_path = os.path.join(OVERLAY_MERGED, "system/hardware/tici/agnos.json")
+   target_slot_number = get_target_slot_number()
+@@ -238,16 +248,7 @@ class Updater:
+ 
+   @property
+   def target_branch(self) -> str:
+-    b: str | None = self.params.get("UpdaterTargetBranch")
+-    if b is None:
+-      b = self.get_branch(BASEDIR)
+-    b = {
+-      ("tizi", "release3"): "release-tizi",
+-      ("tizi", "release3-staging"): "release-tizi-staging",
+-      ("mici", "release3"): "release-mici",
+-      ("mici", "release3-staging"): "release-mici-staging",
+-    }.get((HARDWARE.get_device_type(), b), b)
+-    return b
++    return ARS_BRANCH
+ 
+   @property
+   def update_ready(self) -> bool:
+@@ -308,7 +309,7 @@ class Updater:
+       try:
+         branch = self.get_branch(basedir)
+         commit = self.get_commit_hash(basedir)[:7]
+-        with open(os.path.join(basedir, "openpilot", "common", "version.h")) as f:
++        with open(os.path.join(basedir, "runtime", "openpilot", "common", "version.h")) as f:
+           version = f.read().split('"')[1]
+ 
+         commit_unix_ts = run(["git", "show", "-s", "--format=%ct", "HEAD"], basedir).rstrip()
+@@ -350,7 +351,7 @@ class Updater:
+       self._has_internet = False
+ 
+     setup_git_options(OVERLAY_MERGED)
+-    output = run(["git", "ls-remote", "--heads"], OVERLAY_MERGED)
++    output = run(["git", "ls-remote", "--exit-code", "--heads", "origin", "refs/heads/" + ARS_BRANCH], OVERLAY_MERGED)
+ 
+     self.branches.clear()
+     for line in output.split('\n'):
+@@ -362,6 +363,8 @@ class Updater:
+     cur_branch = self.get_branch(OVERLAY_MERGED)
+     cur_commit = self.get_commit_hash(OVERLAY_MERGED)
+     new_branch = self.target_branch
++    if not self.branches.get(new_branch):
++      raise RuntimeError("ars510-bsm not found on installer remote")
+     new_commit = self.branches[new_branch]
+     if (cur_branch, cur_commit) != (new_branch, new_commit):
+       cloudlog.info(f"update available, {cur_branch} ({str(cur_commit)[:7]}) -> {new_branch} ({str(new_commit)[:7]})")
+@@ -369,6 +372,8 @@ class Updater:
+       cloudlog.info(f"up to date on {cur_branch} ({str(cur_commit)[:7]})")
+ 
+   def fetch_update(self) -> None:
++    if not self.update_available:
++      return
+     cloudlog.info("attempting git fetch inside staging overlay")
+ 
+     self.params.put("UpdaterState", "downloading...", block=True)
+@@ -383,6 +388,10 @@ class Updater:
+ 
+     branch = self.target_branch
+     git_fetch_output = run(["git", "fetch", "origin", branch], OVERLAY_MERGED)
++    if run(["git", "rev-parse", "FETCH_HEAD"], OVERLAY_MERGED).strip() != self.branches[branch]:
++      raise RuntimeError("Branch changed during fetch, retry the update check")
++    if run(["git", "ls-tree", "FETCH_HEAD", "runtime"], OVERLAY_MERGED).strip():
++      raise RuntimeError("Invalid package: runtime must remain untracked")
+     cloudlog.info("git fetch success: %s", git_fetch_output)
+ 
+     cloudlog.info("git reset in progress")
+@@ -392,7 +401,7 @@ class Updater:
+       ["git", *nolfs, "checkout", "--force", "--no-recurse-submodules", "-B", branch, "FETCH_HEAD"],
+       ["git", "branch", "--set-upstream-to", f"origin/{branch}"],
+       ["git", *nolfs, "reset", "--hard"],
+-      ["git", "clean", "-xdff"],
++      ["git", "clean", "-xdff", "-e", "runtime/"],
+       ["git", "submodule", "sync"],
+       ["git", "submodule", "update", "--init", "--recursive"],
+       ["git", "submodule", "foreach", "--recursive", "git", "reset", "--hard"],

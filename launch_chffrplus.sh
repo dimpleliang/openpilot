@@ -2,6 +2,18 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 cd "$root"
+if [[ "${1:-}" == --prepare-only ]]; then
+  [[ -f runtime/.git/ars510-ready ]] || exit 1
+elif [[ -f .overlay_init ]]; then
+  python3 ./activate.py || {
+    rc=$?
+    if [[ $rc == 42 ]]; then
+      cd -P "$root"
+      exec "$root/launch_openpilot.sh"
+    fi
+    exit "$rc"
+  }
+fi
 op=5df3948e31e94c423a7402d06a19d7c3cf64383d
 dbc=66b4002800e30b0ca28f91f73e7dd872da147c76
 echo 'd50d4edbaa955e4b529a79d566f800d2c721396a3b815020ffeed5545599ade0  ARS510.patch' | sha256sum -c -
@@ -78,6 +90,13 @@ if ! sha256sum -c "$root/observer.sha256" --quiet >/dev/null 2>&1; then
   git apply "$root/observer.patch"
 fi
 sha256sum -c "$root/observer.sha256" --quiet
+if ! sha256sum -c "$root/updater.sha256" --quiet >/dev/null 2>&1; then
+  git apply --check "$root/updater.patch"
+  git apply "$root/updater.patch"
+fi
+sha256sum -c "$root/updater.sha256" --quiet
 touch .git/ars510-ready
+if [[ "${1:-}" == --prepare-only ]]; then exit 0; fi
+if [[ -f .overlay_init ]]; then mv .overlay_init .git/legacy-overlay-init; fi
 echo "Launching openpilot 1.0 with ARS510 ACC and RAV4 BSM + Taiwan lab"
 exec ./launch_openpilot.sh
