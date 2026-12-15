@@ -1,0 +1,40 @@
+diff --git a/openpilot/selfdrive/ui/onroad/augmented_road_view.py b/openpilot/selfdrive/ui/onroad/augmented_road_view.py
+index e14afdf..3580ee7 100644
+--- a/openpilot/selfdrive/ui/onroad/augmented_road_view.py
++++ b/openpilot/selfdrive/ui/onroad/augmented_road_view.py
+@@ -81,6 +81,7 @@ class AugmentedRoadView(CameraView):
+     # Draw all UI overlays
+     self.model_renderer.render(self._content_rect)
+     self._hud_renderer.render(self._content_rect)
++    self._draw_bsm_edges(self._content_rect)
+     self.alert_renderer.render(self._content_rect)
+     self.driver_state_renderer.render(self._content_rect)
+ 
+@@ -93,6 +94,27 @@ class AugmentedRoadView(CameraView):
+     # Draw colored border based on driving state
+     self._draw_border(rect)
+ 
++  def _draw_bsm_edges(self, rect):
++    sm = ui_state.sm
++    if not (ui_state.received_since_started("carState") and sm.alive["carState"] and sm.valid["carState"]):
++      return
++    cs = sm["carState"]
++    if not cs.canValid or not (cs.leftBlindspot or cs.rightBlindspot):
++      return
++
++    color = rl.Color(255, 177, 24, 255)
++    h = round(rect.height * 0.30)
++    t = max(3, round(rect.height * 0.014))
++    arm = 4 * t
++    top = round(rect.y + (rect.height - h) / 2)
++    for left, active in ((True, cs.leftBlindspot), (False, cs.rightBlindspot)):
++      if active:
++        x = round(rect.x) + t if left else round(rect.x + rect.width) - 2 * t
++        start = x if left else x + t - arm
++        rl.draw_rectangle_rec(rl.Rectangle(x, top, t, h), color)
++        rl.draw_rectangle_rec(rl.Rectangle(start, top, arm, t), color)
++        rl.draw_rectangle_rec(rl.Rectangle(start, top + h - t, arm, t), color)
++
+   def _handle_mouse_press(self, _):
+     if self._click_callback is not None:
+       self._click_callback()
