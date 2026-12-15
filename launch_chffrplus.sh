@@ -4,7 +4,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 cd "$root"
 op=5df3948e31e94c423a7402d06a19d7c3cf64383d
 dbc=66b4002800e30b0ca28f91f73e7dd872da147c76
-echo 'bd3cb78638b40be3a39ab861919226d37c73ddee3249ecd855cbf0348224bad5  ARS510.patch' | sha256sum -c -
+echo 'd50d4edbaa955e4b529a79d566f800d2c721396a3b815020ffeed5545599ade0  ARS510.patch' | sha256sum -c -
 trap 'echo "ARS510 setup stopped at line $LINENO. Check network, disk and source versions. No controller started." >&2' ERR
 if [[ ! -d runtime/.git ]]; then
   mkdir -p runtime
@@ -37,5 +37,5 @@ fi
   sha256sum -c "$root/installed.sha256" --quiet
 )
 touch .git/ars510-ready
-echo "Launching openpilot 1.0 with ARS510 ACC target decoder"
+echo "Launching openpilot 1.0 with ARS510 ACC and RAV4 BSM lab"
 exec ./launch_openpilot.sh

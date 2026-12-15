@@ -1820,11 +1820,145 @@ index 0000000..4562996
 +  car_interface.update = update
 +  car_interface._ars510_hooked = True
 +  return car_interface
+diff --git a/opendbc/car/toyota/carcontroller.py b/opendbc/car/toyota/carcontroller.py
+index 8216a4f..088aee3 100644
+--- a/opendbc/car/toyota/carcontroller.py
++++ b/opendbc/car/toyota/carcontroller.py
+@@ -8,6 +8,7 @@ from opendbc.car.common.pid import PIDController
+ from opendbc.car.secoc import add_mac, build_sync_mac
+ from opendbc.car.interfaces import CarControllerBase
+ from opendbc.car.toyota import toyotacan
++from opendbc.car.toyota import enhanced_bsm
+ from opendbc.car.toyota.values import CAR, CarControllerParams, ToyotaFlags
+ from opendbc.can import CANPacker
+ 
+@@ -49,6 +50,7 @@ def get_long_tune(CP, params):
+ class CarController(CarControllerBase):
+   def __init__(self, dbc_names, CP):
+     super().__init__(dbc_names, CP)
++    self.bsm_poll = enhanced_bsm.Poll() if enhanced_bsm.enabled(CP) else None
+     self.params = CarControllerParams(self.CP)
+     self.last_torque = 0
+     self.last_angle = 0
+@@ -304,5 +306,7 @@ class CarController(CarControllerBase):
+     new_actuators.steeringAngleDeg = self.last_angle
+     new_actuators.accel = self.accel
+ 
++    if self.bsm_poll is not None:
++      can_sends.extend(self.bsm_poll.update(CS.out, self.frame))
+     self.frame += 1
+     return new_actuators, can_sends
+diff --git a/opendbc/car/toyota/carstate.py b/opendbc/car/toyota/carstate.py
+index 1724e74..ea85c02 100644
+--- a/opendbc/car/toyota/carstate.py
++++ b/opendbc/car/toyota/carstate.py
+@@ -5,6 +5,7 @@ from opendbc.car import Bus, DT_CTRL, create_button_events, structs
+ from opendbc.car.common.conversions import Conversions as CV
+ from opendbc.car.common.filter_simple import FirstOrderFilter
+ from opendbc.car.interfaces import CarStateBase
++from opendbc.car.toyota import enhanced_bsm
+ from opendbc.car.toyota.values import ToyotaFlags, CAR, DBC, STEER_THRESHOLD, EPS_SCALE
+ 
+ ButtonType = structs.CarState.ButtonEvent.Type
+@@ -25,6 +26,7 @@ PERM_STEER_FAULTS = (3, 17)
+ class CarState(CarStateBase):
+   def __init__(self, CP):
+     super().__init__(CP)
++    self.bsm = enhanced_bsm.Blindspot() if enhanced_bsm.enabled(CP) else None
+     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
+     self.eps_torque_scale = EPS_SCALE[CP.carFingerprint] / 100.
+     self.cluster_speed_hyst_gap = CV.KPH_TO_MS / 2.
+@@ -196,6 +198,8 @@ class CarState(CarStateBase):
+         buttonEvents += create_button_events(self.distance_button, prev_distance_button, {1: ButtonType.gapAdjustCruise})
+ 
+     ret.buttonEvents = buttonEvents
++    if self.bsm is not None:
++      self.bsm.merge(cp, ret)
+     return ret
+ 
+   @staticmethod
+@@ -204,6 +208,8 @@ class CarState(CarStateBase):
+       ("BLINKERS_STATE", float('nan')),
+     ]
+ 
++    if enhanced_bsm.enabled(CP):
++      pt_messages.append(("BSM_RESPONSE", float('nan')))
+     return {
+       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 0),
+       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 2),
+diff --git a/opendbc/car/toyota/enhanced_bsm.py b/opendbc/car/toyota/enhanced_bsm.py
+new file mode 100644
+index 0000000..e606428
+--- /dev/null
++++ b/opendbc/car/toyota/enhanced_bsm.py
+@@ -0,0 +1,53 @@
++"""RAV4 lab port of dimpleliang/ars510-dev Enhanced BSM (arne182, rav4kumar, SP #502)."""
++from opendbc.car import structs
++from opendbc.car.can_definitions import CanData
++from opendbc.car.toyota.values import ToyotaSafetyFlags
++
++Gear = structs.CarState.GearShifter
++SIDES = (0x41, 0x42)
++FORWARD = (Gear.drive, Gear.sport)
++
++
++def enabled(cp):
++  return bool(cp.safetyConfigs[0].safetyParam & ToyotaSafetyFlags.ENHANCED_BSM)
++
++
++class Blindspot:
++  def __init__(self):
++    self.ttl = dict.fromkeys(SIDES, 0)
++
++  def merge(self, parser, state):
++    if state.gearShifter not in FORWARD:
++      self.ttl = dict.fromkeys(SIDES, 0)
++      return
++    for side in SIDES:
++      self.ttl[side] = max(0, self.ttl[side] - 1)
++    values = parser.vl_all["BSM_RESPONSE"]
++    for side, service, item, first, second in zip(*(values[k] for k in ("SIDE", "SERVICE", "ITEM", "D1", "D2")), strict=True):
++      if side in SIDES and service == 0x61 and item == 0x69:
++        self.ttl[side] = 100 if max(first, second) > 35 else 0
++    state.leftBlindspot = state.leftBlindspot or bool(self.ttl[SIDES[0]])
++    state.rightBlindspot = state.rightBlindspot or bool(self.ttl[SIDES[1]])
++
++
++class Poll:
++  def __init__(self):
++    self.started = False
++    self.stable = 0
++
++  def update(self, state, frame):
++    if not state.canValid or state.gearShifter not in FORWARD or frame <= 200:
++      self.stable = 0
++      if self.started:
++        self.started = False
++        return [CanData(0x750, bytes([s, 2, 0x10, 1, 0, 0, 0, 0]), 0) for s in SIDES]
++      return []
++    if not self.started:
++      self.stable += 1
++      if self.stable < 20:
++        return []
++      self.started = True
++      return [CanData(0x750, bytes([s, 2, 0x10, 0x60, 0, 0, 0, 0]), 0) for s in SIDES]
++    if frame % 10 == 0:
++      return [CanData(0x750, bytes([SIDES[(frame // 10) % 2], 2, 0x21, 0x69, 0, 0, 0, 0]), 0)]
++    return []
 diff --git a/opendbc/car/toyota/interface.py b/opendbc/car/toyota/interface.py
-index 2090e7f..20ca4c5 100644
+index 2090e7f..1788250 100644
 --- a/opendbc/car/toyota/interface.py
 +++ b/opendbc/car/toyota/interface.py
-@@ -136,3 +136,12 @@ class CarInterface(CarInterfaceBase):
+@@ -87,6 +87,8 @@ class CarInterface(CarInterfaceBase):
+     # Detect flipped signals and enable for C-HR and others
+     if 0x3F6 in fingerprint[0] and ret.flags & ToyotaFlags.TSS2:
+       ret.flags |= ToyotaFlags.HAS_BSM.value
++      if candidate in (CAR.TOYOTA_RAV4_TSS2_2022, CAR.TOYOTA_RAV4_TSS2_2023):
++        ret.safetyConfigs[0].safetyParam |= ToyotaSafetyFlags.ENHANCED_BSM.value
+ 
+     ret.radarUnavailable = Bus.radar not in DBC[candidate]
+ 
+@@ -136,3 +138,12 @@ class CarInterface(CarInterfaceBase):
      # re-enable radar if alpha longitudinal toggled on radar-ACC car
      communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, uds.CONTROL_TYPE.ENABLE_RX_ENABLE_TX, uds.MESSAGE_TYPE.NORMAL])
      CarInterface.init(CP, can_recv, can_send, communication_control)
@@ -1837,6 +1971,18 @@ index 2090e7f..20ca4c5 100644
 +  from opendbc.car.carlog import carlog  # noqa: E402
 +  carlog.exception("ARS510: hook not installed, Toyota runs as shipped; run ars510-radar/openpilot/install.py again")
 +# <<< ars510-radar
+diff --git a/opendbc/car/toyota/values.py b/opendbc/car/toyota/values.py
+index b78af2f..6b9cfc4 100644
+--- a/opendbc/car/toyota/values.py
++++ b/opendbc/car/toyota/values.py
+@@ -56,6 +56,7 @@ class ToyotaSafetyFlags(IntFlag):
+   STOCK_LONGITUDINAL = (2 << 8)
+   LTA = (4 << 8)
+   SECOC = (8 << 8)
++  ENHANCED_BSM = (16 << 8)
+ 
+ 
+ class ToyotaFlags(IntFlag):
 diff --git a/opendbc/dbc/ars510_acc_target.dbc b/opendbc/dbc/ars510_acc_target.dbc
 new file mode 100644
 index 0000000..22375e7
@@ -2053,3 +2199,81 @@ index 0000000..22375e7
 +VAL_ 569 STATE 1 "TARGET" 2 "NO_TARGET" ;
 +VAL_ 1664 CLASS 0 "STATIONARY_NARROW" 1 "CAR" 2 "TRUCK" 4 "UNCLASSIFIED" 5 "CROSSING" 6 "STATIONARY_WIDE" 7 "NO_TARGET" ;
 +VAL_ 1664 MOTION_STATE 0 "MOVING" 1 "STATIONARY" 2 "ONCOMING" 3 "CROSSING_RIGHT" 4 "CROSSING_LEFT" 6 "STOPPED" ;
+diff --git a/opendbc/dbc/generator/toyota/toyota_nodsu_pt.dbc b/opendbc/dbc/generator/toyota/toyota_nodsu_pt.dbc
+index a7ffbf1..b728f1d 100644
+--- a/opendbc/dbc/generator/toyota/toyota_nodsu_pt.dbc
++++ b/opendbc/dbc/generator/toyota/toyota_nodsu_pt.dbc
+@@ -37,6 +37,13 @@ BO_ 881 LTA_RELATED: 8 FCM
+  SG_ UNKNOWN : 61|1@0+ (1,0) [0|1] "" XXX
+  SG_ STEERING_PRESSED : 63|1@0+ (1,0) [0|1] "" XXX
+ 
++BO_ 1880 BSM_RESPONSE: 8 XXX
++ SG_ SIDE : 7|8@0+ (1,0) [0|255] "" XXX
++ SG_ SERVICE : 23|8@0+ (1,0) [0|255] "" XXX
++ SG_ ITEM : 31|8@0+ (1,0) [0|255] "" XXX
++ SG_ D1 : 47|8@0+ (1,0) [0|255] "" XXX
++ SG_ D2 : 55|8@0+ (1,0) [0|255] "" XXX
++
+ BO_ 1014 BSM: 8 XXX
+  SG_ L_ADJACENT : 0|1@0+ (1,0) [0|1] "" XXX
+  SG_ L_APPROACHING : 8|1@0+ (1,0) [0|1] "" XXX
+diff --git a/opendbc/safety/modes/toyota.h b/opendbc/safety/modes/toyota.h
+index 3a55474..e429dfe 100644
+--- a/opendbc/safety/modes/toyota.h
++++ b/opendbc/safety/modes/toyota.h
+@@ -3,6 +3,10 @@
+ 
+ #include "opendbc/safety/declarations.h"
+ 
++static bool toyota_bsm_enabled(uint16_t param) {
++  return ((param & 0x1800U) == 0x1000U);
++}
++
+ // Stock longitudinal
+ #define TOYOTA_BASE_TX_MSGS \
+   {0x191, 0, 8, .check_relay = true}, {0x412, 0, 8, .check_relay = true}, {0x1D2, 0, 8, .check_relay = false},  /* LKAS + LTA + PCM cancel cmd */  \
+@@ -330,11 +334,15 @@ static bool toyota_tx_hook(const CANPacket_t *msg) {
+     }
+   }
+ 
+-  // UDS: Only tester present ("\x0F\x02\x3E\x00\x00\x00\x00\x00") allowed on diagnostics address
++  // Only the existing radar keepalive and exact gated blind spot messages.
+   if (msg->addr == 0x750U) {
+-    // this address is sub-addressed. only allow tester present to radar (0xF)
+-    bool invalid_uds_msg = GET_BYTES_64_LE(msg, 0, 8) != 0x00000000003E020FULL;
+-    if (invalid_uds_msg) {
++    const uint64_t data = GET_BYTES_64_LE(msg, 0, 8);
++    const bool radar = !safety_setup.toyota_stock_longitudinal && (data == 0x00000000003E020FULL);
++    const bool bsm = toyota_bsm_enabled(safety_setup.current_safety_param) &&
++                     ((data == 0x0000000001100241ULL) || (data == 0x0000000001100242ULL) ||
++                      (data == 0x0000000060100241ULL) || (data == 0x0000000060100242ULL) ||
++                      (data == 0x0000000069210241ULL) || (data == 0x0000000069210242ULL));
++    if (!radar && !bsm) {
+       tx = false;
+     }
+   }
+@@ -347,6 +355,11 @@ static safety_config toyota_init(uint16_t param) {
+     TOYOTA_COMMON_TX_MSGS
+   };
+ 
++  static const CanMsg TOYOTA_BSM_TX_MSGS[] = {
++    TOYOTA_COMMON_TX_MSGS
++    {0x750, 0, 8, .check_relay = false},
++  };
++
+   static const CanMsg TOYOTA_SECOC_TX_MSGS[] = {
+     TOYOTA_COMMON_SECOC_TX_MSGS
+   };
+@@ -387,7 +400,11 @@ static safety_config toyota_init(uint16_t param) {
+     }
+   } else {
+     if (safety_setup.toyota_stock_longitudinal) {
+-      SET_TX_MSGS(TOYOTA_TX_MSGS, ret);
++      if (toyota_bsm_enabled(param)) {
++        SET_TX_MSGS(TOYOTA_BSM_TX_MSGS, ret);
++      } else {
++        SET_TX_MSGS(TOYOTA_TX_MSGS, ret);
++      }
+     } else {
+       SET_TX_MSGS(TOYOTA_LONG_TX_MSGS, ret);
+     }
