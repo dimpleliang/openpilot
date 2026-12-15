@@ -1,0 +1,74 @@
+diff --git a/openpilot/selfdrive/ui/onroad/augmented_road_view.py b/openpilot/selfdrive/ui/onroad/augmented_road_view.py
+index 7c9b7ba..ca45ba7 100644
+--- a/openpilot/selfdrive/ui/onroad/augmented_road_view.py
++++ b/openpilot/selfdrive/ui/onroad/augmented_road_view.py
+@@ -47,6 +47,7 @@ class AugmentedRoadView(CameraView):
+ 
+     self.model_renderer = ModelRenderer()
+     self._hud_renderer = HudRenderer()
++    self._edge_alpha = [0., 0.]
+     self._tw_check = 0.
+     self._tw_lines = []
+     self.alert_renderer = AlertRenderer()
+@@ -85,7 +86,6 @@ class AugmentedRoadView(CameraView):
+     # Draw all UI overlays
+     self.model_renderer.render(self._content_rect)
+     self._hud_renderer.render(self._content_rect)
+-    self._draw_bsm_edges(self._content_rect)
+     self._draw_tw_events(self._content_rect)
+     self.alert_renderer.render(self._content_rect)
+     self.driver_state_renderer.render(self._content_rect)
+@@ -126,26 +126,28 @@ class AugmentedRoadView(CameraView):
+       rl.draw_rectangle_rounded(rl.Rectangle(x - 26, y - 12, width + 52, 80), 0.35, 8, rl.Color(12, 20, 28, 232))
+       draw(font, text, rl.Vector2(x, y + (56 - size) / 2), size, 0, rl.Color(255, 213, 115, 255))
+ 
+-  def _draw_bsm_edges(self, rect):
++  def _draw_bsm_border(self, rect, border_rect, roundness):
+     sm = ui_state.sm
+-    if not (ui_state.received_since_started("carState") and sm.alive["carState"] and sm.valid["carState"]):
++    if not (ui_state.received_since_started("carState") and sm.alive["carState"] and
++            sm.valid["carState"] and sm["carState"].canValid):
++      self._edge_alpha = [0., 0.]
+       return
+     cs = sm["carState"]
+-    if not cs.canValid or not (cs.leftBlindspot or cs.rightBlindspot):
+-      return
+-
+-    color = rl.Color(255, 177, 24, 255)
+-    h = round(rect.height * 0.30)
+-    t = max(3, round(rect.height * 0.014))
+-    arm = 4 * t
+-    top = round(rect.y + (rect.height - h) / 2)
+-    for left, active in ((True, cs.leftBlindspot), (False, cs.rightBlindspot)):
+-      if active:
+-        x = round(rect.x) + t if left else round(rect.x + rect.width) - 2 * t
+-        start = x if left else x + t - arm
+-        rl.draw_rectangle_rec(rl.Rectangle(x, top, t, h), color)
+-        rl.draw_rectangle_rec(rl.Rectangle(start, top, arm, t), color)
+-        rl.draw_rectangle_rec(rl.Rectangle(start, top + h - t, arm, t), color)
++    # Reuse the status border geometry. Share a single split pixel for odd widths.
++    x0, x1 = round(rect.x), round(rect.x + rect.width)
++    mid = (x0 + x1) // 2
++    weight = 1. / (1. + 0.08 * gui_app.target_fps)
++    for i, (active, start, end) in enumerate(((cs.leftBlindspot, x0, mid), (cs.rightBlindspot, mid, x1))):
++      alpha = self._edge_alpha[i] + weight * (float(active) - self._edge_alpha[i])
++      self._edge_alpha[i] = 1. if alpha > 0.998 else alpha
++      if alpha < 0.02:
++        continue
++      tint = rl.Color(255, 140, 0, round(255 * self._edge_alpha[i]))
++      rl.begin_scissor_mode(start, round(rect.y), end - start, round(rect.height))
++      try:
++        rl.draw_rectangle_rounded_lines_ex(border_rect, roundness, 10, UI_BORDER_SIZE, tint)
++      finally:
++        rl.end_scissor_mode()
+ 
+   def _handle_mouse_press(self, _):
+     if self._click_callback is not None:
+@@ -162,6 +164,7 @@ class AugmentedRoadView(CameraView):
+     border_rect = rl.Rectangle(rect.x + UI_BORDER_SIZE, rect.y + UI_BORDER_SIZE,
+                                rect.width - 2 * UI_BORDER_SIZE, rect.height - 2 * UI_BORDER_SIZE)
+     rl.draw_rectangle_rounded_lines_ex(border_rect, border_roundness, 10, UI_BORDER_SIZE, border_color)
++    self._draw_bsm_border(rect, border_rect, border_roundness)
+ 
+   def _switch_stream_if_needed(self, sm):
+     if sm['carParams'].openpilotLongitudinalControl and WIDE_CAM in self.available_streams:
