@@ -1,0 +1,163 @@
+diff --git a/openpilot/selfdrive/ui/onroad/augmented_road_view.py b/openpilot/selfdrive/ui/onroad/augmented_road_view.py
+index 6d278f8..7c9b7ba 100644
+--- a/openpilot/selfdrive/ui/onroad/augmented_road_view.py
++++ b/openpilot/selfdrive/ui/onroad/augmented_road_view.py
+@@ -11,7 +11,7 @@ from openpilot.selfdrive.ui.onroad.driver_state import DriverStateRenderer
+ from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
+ from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
+ from openpilot.selfdrive.ui.onroad.cameraview import CameraView
+-from openpilot.system.ui.lib.application import gui_app, FontWeight
++from openpilot.system.ui.lib.application import gui_app
+ from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
+ from openpilot.common.transformations.orientation import rot_from_euler
+ 
+@@ -116,7 +116,7 @@ class AugmentedRoadView(CameraView):
+         pass
+     if not self._tw_lines:
+       return
+-    font = gui_app.font(FontWeight.UNIFONT)
++    font = gui_app.tw_event_font(self._tw_lines)
+     draw = getattr(rl, "_orig_draw_text_ex", rl.draw_text_ex)
+     for i, text in enumerate(self._tw_lines):
+       size = min(56, (rect.width - 510) / max(len(text), 1))
+diff --git a/openpilot/selfdrive/ui/translations/app_zh-CHT.po b/openpilot/selfdrive/ui/translations/app_zh-CHT.po
+index db2889e..e422a02 100644
+--- a/openpilot/selfdrive/ui/translations/app_zh-CHT.po
++++ b/openpilot/selfdrive/ui/translations/app_zh-CHT.po
+@@ -124,7 +124,7 @@ msgstr "連線中..."
+ 
+ #: openpilot/selfdrive/ui/layouts/settings/device.py
+ msgid "Cabin Camera"
+-msgstr ""
++msgstr "車內鏡頭"
+ 
+ #: openpilot/system/ui/widgets/confirm_dialog.py
+ #: openpilot/system/ui/widgets/keyboard.py
+@@ -328,7 +328,7 @@ msgstr "IP 位址"
+ 
+ #: openpilot/selfdrive/ui/layouts/settings/toggles.py
+ msgid "Initial Max Speed"
+-msgstr ""
++msgstr "初始最高速度"
+ 
+ #: openpilot/selfdrive/ui/layouts/settings/software.py
+ msgid "Install Update"
+@@ -348,7 +348,7 @@ msgstr "LTE"
+ 
+ #: openpilot/selfdrive/ui/layouts/settings/developer.py
+ msgid "Lateral Maneuver Mode"
+-msgstr ""
++msgstr "側向操作模式"
+ 
+ #: openpilot/selfdrive/ui/layouts/settings/developer.py
+ msgid "Longitudinal Maneuver Mode"
+@@ -450,7 +450,7 @@ msgstr "在計量制行動網路時避免大量上傳"
+ 
+ #: openpilot/selfdrive/ui/layouts/settings/device.py
+ msgid "Preview the cabin camera to ensure that driver monitoring has good visibility. (vehicle must be off)"
+-msgstr ""
++msgstr "預覽車內鏡頭畫面，確認駕駛監控系統的視野良好。（車輛須熄火）"
+ 
+ #: openpilot/selfdrive/ui/widgets/pairing_dialog.py
+ msgid "QR Code Error"
+@@ -482,7 +482,7 @@ msgstr "重新啟動並更新"
+ 
+ #: openpilot/selfdrive/ui/layouts/settings/toggles.py
+ msgid "Record and Upload Cabin Camera"
+-msgstr ""
++msgstr "錄製並上傳車內影像"
+ 
+ #: openpilot/selfdrive/ui/layouts/settings/toggles.py
+ msgid "Record and Upload Microphone Audio"
+@@ -622,7 +622,7 @@ msgstr "立即升級"
+ 
+ #: openpilot/selfdrive/ui/layouts/settings/toggles.py
+ msgid "Upload data from the cabin camera and help improve the driver monitoring algorithm."
+-msgstr ""
++msgstr "上傳車內鏡頭資料，協助改善駕駛監控演算法。"
+ 
+ #: openpilot/selfdrive/ui/layouts/settings/toggles.py
+ msgid "Use Metric System"
+diff --git a/openpilot/system/ui/lib/application.py b/openpilot/system/ui/lib/application.py
+index 843eb78..a3910ec 100644
+--- a/openpilot/system/ui/lib/application.py
++++ b/openpilot/system/ui/lib/application.py
+@@ -193,6 +193,10 @@ class GuiApplication:
+   def __init__(self, width: int | None = None, height: int | None = None):
+     self._set_log_callback()
+ 
++    self._tw_font = None
++    self._tw_chars: set[str] = set()
++    self._tw_retired = []
++    self._tw_retry = 0.
+     self._fonts: dict[FontWeight, rl.Font] = {}
+     self._fallback_fonts: dict[str, rl.Font] = {}
+     self._font_chars: set[str] = set()
+@@ -551,6 +555,11 @@ class GuiApplication:
+       rl.unload_texture(texture)
+     self._textures = {}
+ 
++    self._release_tw_retired()
++    if self._tw_font is not None:
++      rl.unload_font(self._tw_font)
++      self._tw_font = None
++    self._tw_chars.clear()
+     for font in self._fonts.values():
+       rl.unload_font(font)
+     self._fonts = {}
+@@ -648,6 +657,7 @@ class GuiApplication:
+           self._draw_grid()
+ 
+         rl.end_drawing()
++        self._release_tw_retired()
+ 
+         self._frame += 1
+ 
+@@ -663,6 +673,39 @@ class GuiApplication:
+   def font_chars(self) -> set[str]:
+     return self._font_chars
+ 
++  def _release_tw_retired(self):
++    for font in self._tw_retired:
++      rl.unload_font(font)
++    self._tw_retired.clear()
++
++  def tw_event_font(self, lines):
++    # Keep the shared font intact. A single private atlas covers both current lines.
++    base = self.font(FontWeight.UNIFONT)
++    needed = set("".join(lines)).difference(self._tw_base)
++    if not needed:
++      return base
++    if needed <= self._tw_chars and self._tw_font is not None:
++      return self._tw_font
++    if time.monotonic() < self._tw_retry:
++      return self._tw_font if self._tw_font is not None else base
++    extra = self._tw_chars | needed
++    if len(extra) > 256:
++      extra = needed  # at most two lines of 48 characters
++    points = sorted(map(ord, self._tw_base | extra))
++    try:
++      with as_file(FONT_DIR) as folder:
++        font = rl.load_font_ex((folder / FontWeight.UNIFONT).as_posix(), 16, points, len(points))
++      if not font.texture.id or font.texture.id == base.texture.id or font.texture.id == rl.get_font_default().texture.id:
++        raise RuntimeError("invalid alert font texture")
++    except Exception as exc:
++      self._tw_retry = time.monotonic() + 10
++      cloudlog.warning(f"Freeway font unavailable: {exc}")
++      return self._tw_font if self._tw_font is not None else base
++    if self._tw_font is not None:
++      self._tw_retired.append(self._tw_font)
++    self._tw_font, self._tw_chars = font, extra
++    return font
++
+   def fallback_font(self) -> rl.Font:
+     language = multilang.language
+     if language not in self._fallback_fonts:
+@@ -693,6 +736,7 @@ class GuiApplication:
+       if code not in FONT_FALLBACK_LANGUAGES:
+         base_chars.update(TRANSLATIONS_DIR.joinpath(f"app_{code}.po").read_text(encoding="utf-8"))
+ 
++    self._tw_base = frozenset(unifont_chars)
+     self._font_chars = base_chars
+     for font_weight_file in FontWeight:
+       with as_file(FONT_DIR) as fspath:
