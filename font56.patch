@@ -1,0 +1,21 @@
+diff --git a/openpilot/selfdrive/ui/onroad/augmented_road_view.py b/openpilot/selfdrive/ui/onroad/augmented_road_view.py
+index 4a12c5e..6d278f8 100644
+--- a/openpilot/selfdrive/ui/onroad/augmented_road_view.py
++++ b/openpilot/selfdrive/ui/onroad/augmented_road_view.py
+@@ -119,12 +119,12 @@ class AugmentedRoadView(CameraView):
+     font = gui_app.font(FontWeight.UNIFONT)
+     draw = getattr(rl, "_orig_draw_text_ex", rl.draw_text_ex)
+     for i, text in enumerate(self._tw_lines):
+-      size = min(48, (rect.width - 510) / max(len(text), 1))
++      size = min(56, (rect.width - 510) / max(len(text), 1))
+       width = rl.measure_text_ex(font, text, size, 0).x
+       x = rect.x + (rect.width - width) / 2
+-      y = rect.y + rect.height - 122 - 78 * i
+-      rl.draw_rectangle_rounded(rl.Rectangle(x - 26, y - 12, width + 52, 72), 0.35, 8, rl.Color(12, 20, 28, 232))
+-      draw(font, text, rl.Vector2(x, y + (48 - size) / 2), size, 0, rl.Color(255, 213, 115, 255))
++      y = rect.y + rect.height - 130 - 88 * i
++      rl.draw_rectangle_rounded(rl.Rectangle(x - 26, y - 12, width + 52, 80), 0.35, 8, rl.Color(12, 20, 28, 232))
++      draw(font, text, rl.Vector2(x, y + (56 - size) / 2), size, 0, rl.Color(255, 213, 115, 255))
+ 
+   def _draw_bsm_edges(self, rect):
+     sm = ui_state.sm

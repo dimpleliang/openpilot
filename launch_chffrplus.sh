@@ -36,6 +36,10 @@ fi
   fi
   sha256sum -c "$root/installed.sha256" --quiet
 )
+ui=openpilot/selfdrive/ui/onroad/augmented_road_view.py
+if [[ "$(sha256sum "$ui" | cut -d" " -f1)" == "bcd9dc6a5d525f1ee466c3abca8d648a0227e72c7eff99cbf1b4458e1d98b712" ]]; then
+  git apply "$root/font56.patch"
+fi
 if ! sha256sum -c "$root/taiwan.sha256" --quiet >/dev/null 2>&1; then
   if ! git apply --reverse --check "$root/taiwan.patch" >/dev/null 2>&1; then
     ui=openpilot/selfdrive/ui/onroad/augmented_road_view.py
