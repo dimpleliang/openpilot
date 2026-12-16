@@ -1,0 +1,53 @@
+diff --git a/openpilot/selfdrive/ui/onroad/model_renderer.py b/openpilot/selfdrive/ui/onroad/model_renderer.py
+index ea5060b..136c9aa 100644
+--- a/openpilot/selfdrive/ui/onroad/model_renderer.py
++++ b/openpilot/selfdrive/ui/onroad/model_renderer.py
+@@ -146,16 +146,38 @@ class ModelRenderer(Widget):
+ 
+   def _in_own_lane(self, d, y):
+     """Is a point d metres ahead and y metres to the right inside the lane the model is driving in?"""
+-    left, right = self._lane_lines[1].raw_points, self._lane_lines[2].raw_points
+-    # Use the model's own left and right lane lines when it sees both, so the real lane width applies.
+-    if len(left) and len(right) and self._lane_line_probs[1] > 0.5 and self._lane_line_probs[2] > 0.5:
+-      y_left = float(np.interp(d, left[:, 0], left[:, 1]))
+-      y_right = float(np.interp(d, right[:, 0], right[:, 1]))
+-      if 2.5 < y_right - y_left < 4.5:  # ignore lines that do not describe one lane
+-        return y_left < y < y_right
+-    # No usable lane lines: half an ordinary lane either side of the planned path.
+-    path = self._path.raw_points
+-    return abs(y - float(np.interp(d, path[:, 0], path[:, 1]))) < 1.8
++    def at(points):
++      return float(np.interp(d, points[:, 0], points[:, 1]))
++
++    centre = at(self._path.raw_points)
++    width = getattr(self, '_ars_lane_width', 3.6)  # last width measured between two clearly seen lane lines
++
++    def boundary(line, prob, edge, std, sign):
++      # A clearly seen lane line bounds the lane. Without one (worn paint, or a kerb with a red line where a
++      # lane line would be) the road edge does, provided it lies where this lane's own boundary would be.
++      if len(line) and prob > 0.5:
++        return at(line), True
++      if len(edge) and std < 0.5 and 0.9 < sign * (at(edge) - centre) < width / 2 + 1.2:
++        return at(edge), False
++      return None, False
++
++    left, left_line = boundary(self._lane_lines[1].raw_points, self._lane_line_probs[1],
++                               self._road_edges[0].raw_points, self._road_edge_stds[0], -1)
++    right, right_line = boundary(self._lane_lines[2].raw_points, self._lane_line_probs[2],
++                                 self._road_edges[1].raw_points, self._road_edge_stds[1], 1)
++    if left is not None and right is not None:
++      if not 2.5 < right - left < 4.5:
++        left = right = None  # the two boundaries do not describe one lane
++      elif left_line and right_line:
++        self._ars_lane_width = width = 0.98 * width + 0.02 * (right - left)
++    # A missing side sits one lane width from the other; with neither, the lane is centred on the planned path.
++    if left is None and right is None:
++      left, right = centre - width / 2, centre + width / 2
++    elif left is None:
++      left = right - width
++    elif right is None:
++      right = left + width
++    return left < y < right
+ 
+   def _update_raw_points(self, model):
+     """Update raw 3D points from model data"""

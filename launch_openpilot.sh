@@ -131,6 +131,11 @@ if ! sha256sum -c "$root/observer.sha256" --quiet >/dev/null 2>&1; then
   if echo 'd69acb6d7674fa5d06a5096b850e45671fdb38e8559a3185cae282d17c23adb6  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
     git apply --check "$root/observer-lines-upgrade.patch"
     git apply "$root/observer-lines-upgrade.patch"
+  fi
+  # Lane lines alone become lane lines, then road edges, then the last measured lane width.
+  if echo '8b820eedcfdf53ab73c3a4a4b28c5653966dd9359cb7332138822746352ef32e  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
+    git apply --check "$root/observer-edges-upgrade.patch"
+    git apply "$root/observer-edges-upgrade.patch"
   else
     git apply --check "$root/observer.patch"
     git apply "$root/observer.patch"
