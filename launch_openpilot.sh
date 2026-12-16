@@ -126,6 +126,11 @@ if ! sha256sum -c "$root/observer.sha256" --quiet >/dev/null 2>&1; then
   if echo 'd667ccd4632e613e82dc35d7e7bd0f0cbbf87fbb388c57e7a844d953ae93be96  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
     git apply --check "$root/observer-lane-upgrade.patch"
     git apply "$root/observer-lane-upgrade.patch"
+  fi
+  # Lane colours from a fixed 1.8 m band move to the model's own lane lines.
+  if echo 'd69acb6d7674fa5d06a5096b850e45671fdb38e8559a3185cae282d17c23adb6  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
+    git apply --check "$root/observer-lines-upgrade.patch"
+    git apply "$root/observer-lines-upgrade.patch"
   else
     git apply --check "$root/observer.patch"
     git apply "$root/observer.patch"

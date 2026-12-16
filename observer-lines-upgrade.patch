@@ -1,0 +1,34 @@
+diff --git a/openpilot/selfdrive/ui/onroad/model_renderer.py b/openpilot/selfdrive/ui/onroad/model_renderer.py
+index 0ebb139..ea5060b 100644
+--- a/openpilot/selfdrive/ui/onroad/model_renderer.py
++++ b/openpilot/selfdrive/ui/onroad/model_renderer.py
+@@ -126,8 +126,7 @@ class ModelRenderer(Widget):
+         return
+       for d, y in points[:8]:
+         z = float(np.interp(d, path[:, 0], path[:, 2]))
+-        # own lane: within 1.8 m of the model path at that distance (radar y is left positive, the path right positive)
+-        own_lane = abs(-y - float(np.interp(d, path[:, 0], path[:, 1]))) < 1.8
++        own_lane = self._in_own_lane(d, -y)  # radar y is left positive, the model right positive
+         pt = self._map_to_screen(d, -y, z + self._path_offset_z)
+         if pt is None:
+           continue
+@@ -145,6 +144,19 @@ class ModelRenderer(Widget):
+     except (OSError, ValueError, TypeError, OverflowError):
+       return
+ 
++  def _in_own_lane(self, d, y):
++    """Is a point d metres ahead and y metres to the right inside the lane the model is driving in?"""
++    left, right = self._lane_lines[1].raw_points, self._lane_lines[2].raw_points
++    # Use the model's own left and right lane lines when it sees both, so the real lane width applies.
++    if len(left) and len(right) and self._lane_line_probs[1] > 0.5 and self._lane_line_probs[2] > 0.5:
++      y_left = float(np.interp(d, left[:, 0], left[:, 1]))
++      y_right = float(np.interp(d, right[:, 0], right[:, 1]))
++      if 2.5 < y_right - y_left < 4.5:  # ignore lines that do not describe one lane
++        return y_left < y < y_right
++    # No usable lane lines: half an ordinary lane either side of the planned path.
++    path = self._path.raw_points
++    return abs(y - float(np.interp(d, path[:, 0], path[:, 1]))) < 1.8
++
+   def _update_raw_points(self, model):
+     """Update raw 3D points from model data"""
+     self._path.raw_points = np.array([model.position.x, model.position.y, model.position.z], dtype=np.float32).T
