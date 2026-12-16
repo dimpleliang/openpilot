@@ -1,0 +1,46 @@
+diff --git a/openpilot/selfdrive/car/card.py b/openpilot/selfdrive/car/card.py
+index 44f87de..7de715f 100644
+--- a/openpilot/selfdrive/car/card.py
++++ b/openpilot/selfdrive/car/card.py
+@@ -106,6 +106,9 @@ class Car:
+ 
+       # continue onto next fingerprinting step in pandad
+       self.params.put_bool("FirmwareQueryDone", True, block=True)
++      if selection.status == "manual_passive":
++        # card's passive path installs noOutput and skips CI.init/CI.apply.
++        self.CP.dashcamOnly = True
+       selection.report(self.CP)
+     else:
+       assert RI is not None
+diff --git a/openpilot/selfdrive/car/vehicle_selection.py b/openpilot/selfdrive/car/vehicle_selection.py
+index eb349b9..78f6812 100644
+--- a/openpilot/selfdrive/car/vehicle_selection.py
++++ b/openpilot/selfdrive/car/vehicle_selection.py
+@@ -22,6 +22,10 @@ class VehicleSelection:
+     self.auto = str(candidate or "")
+     if not self.request:
+       return None
++    # Cross-generation RAV4 selections load a real platform in passive mode only.
++    if {self.auto, self.request} == {"TOYOTA_RAV4_TSS2_2022", "TOYOTA_RAV4_TSS2_2023"}:
++      self.status = "manual_passive"
++      return self.request
+     self.status = "rejected"
+     if self.request not in FW_VERSIONS or not fw or (candidate and candidate != self.request):
+       return None
+diff --git a/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py b/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py
+index 145eb6d..5970b39 100644
+--- a/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py
++++ b/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py
+@@ -62,8 +62,11 @@ class VehiclePicker:
+     if not self.info:
+       return local("待確認", "Pending")
+     if self.info.get("request") != self.request:
++      if {self.request, self.info.get("auto")} == {"TOYOTA_RAV4_TSS2_2022", "TOYOTA_RAV4_TSS2_2023"}:
++        return local("下次啟用測試 / 無控制輸出", "Next start: test only")
+       return local("下回啟用時確認", "Check next start")
+-    states = {"rejected": ("未通過檢查 / 自動", "Mismatch / Automatic"), "manual": ("手動", "Manual"),
++    states = {"manual_passive": ("手動測試 / 無控制輸出", "Manual test / No output"),
++              "rejected": ("未通過檢查 / 自動", "Mismatch / Automatic"), "manual": ("手動", "Manual"),
+               "external": ("指定車型", "External"), "auto": ("自動", "Automatic")}
+     return local(*states.get(self.info.get("status"), ("待確認", "Pending")))
+ 
