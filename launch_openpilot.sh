@@ -117,8 +117,14 @@ SUFFIX_VEHICLE
 fi
 sha256sum -c "$root/vehicle.sha256" --quiet
 if ! sha256sum -c "$root/observer.sha256" --quiet >/dev/null 2>&1; then
-  git apply --check "$root/observer.patch"
-  git apply "$root/observer.patch"
+  # An installed observer with the cyan markers only needs the marker colour and size updated.
+  if echo '4116c397b61faefef98c3a2cdd4c0a0f25e854b9fc3fd386f98dd75c39a89273  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
+    git apply --check "$root/observer-red-upgrade.patch"
+    git apply "$root/observer-red-upgrade.patch"
+  else
+    git apply --check "$root/observer.patch"
+    git apply "$root/observer.patch"
+  fi
 fi
 sha256sum -c "$root/observer.sha256" --quiet
 if ! sha256sum -c "$root/updater.sha256" --quiet >/dev/null 2>&1; then

@@ -1,0 +1,19 @@
+diff --git a/openpilot/selfdrive/ui/onroad/model_renderer.py b/openpilot/selfdrive/ui/onroad/model_renderer.py
+index f72e560..e72bd49 100644
+--- a/openpilot/selfdrive/ui/onroad/model_renderer.py
++++ b/openpilot/selfdrive/ui/onroad/model_renderer.py
+@@ -130,11 +130,11 @@ class ModelRenderer(Widget):
+         if pt is None:
+           continue
+         x, bottom = map(float, pt)
+-        cy = bottom - 26
++        cy = bottom - 36
+         if not (rect.x + 38 < x < rect.x + rect.width - 38 and rect.y + 80 < cy < rect.y + rect.height - 190):
+           continue
+-        v = [rl.Vector2(x + dx, cy + dy) for dx, dy in ((0,-13),(13,0),(0,13),(-13,0),(0,-13))]
+-        for width, color in ((7, rl.Color(5, 26, 33, 195)), (3, rl.Color(72, 224, 245, 255))):
++        v = [rl.Vector2(x + dx, cy + dy) for dx, dy in ((0,-18),(18,0),(0,18),(-18,0),(0,-18))]
++        for width, color in ((9, rl.Color(40, 6, 6, 200)), (5, rl.Color(255, 48, 48, 255))):
+           for start, end in zip(v, v[1:]):
+             rl.draw_line_ex(start, end, width, color)
+     except (OSError, ValueError, TypeError, OverflowError):
