@@ -100,6 +100,15 @@ PASSIVE_VEHICLE
   then
     git apply --check "$root/vehicle-sp-upgrade.patch"
     git apply "$root/vehicle-sp-upgrade.patch"
+  fi
+  # The direct selector with (Torque)/(Angle) suffixes only needs its model names updated.
+  if sha256sum -c --quiet - >/dev/null 2>&1 <<'SUFFIX_VEHICLE'
+acc55fdf18c395d9b30ee03bb7694339de22142eda9e2e4efe8e3b3b27d5b3f3  openpilot/selfdrive/car/vehicle_selection.py
+a92d98406df6abe0ddd0acd0560fa09a2d6382d82f49ff6c5ff04e76a71b07be  openpilot/selfdrive/ui/layouts/settings/vehicle_models.py
+SUFFIX_VEHICLE
+  then
+    git apply --check "$root/vehicle-labels-upgrade.patch"
+    git apply "$root/vehicle-labels-upgrade.patch"
   else
     git apply --check "$root/vehicle.patch"
     git apply "$root/vehicle.patch"

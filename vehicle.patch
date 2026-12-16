@@ -155,7 +155,7 @@ index 8e73382..e5710b9 100644
      # TODO: we can do an onroad cycle, but alpha long toggle requires a deinit function to re-enable radar and not fault
 diff --git a/openpilot/selfdrive/ui/layouts/settings/vehicle_models.py b/openpilot/selfdrive/ui/layouts/settings/vehicle_models.py
 new file mode 100644
-index 0000000..bab6ff6
+index 0000000..60715e4
 --- /dev/null
 +++ b/openpilot/selfdrive/ui/layouts/settings/vehicle_models.py
 @@ -0,0 +1,278 @@
@@ -389,13 +389,13 @@ index 0000000..bab6ff6
 +            'RAV4 2016': 'TOYOTA_RAV4',
 +            'RAV4 2017-18': 'TOYOTA_RAV4',
 +            'RAV4 2019-21': 'TOYOTA_RAV4_TSS2',
-+            'RAV4 2022  (Torque)': 'TOYOTA_RAV4_TSS2_2022',
-+            'RAV4 2023-25  (Angle)': 'TOYOTA_RAV4_TSS2_2023',
++            'RAV4 2022': 'TOYOTA_RAV4_TSS2_2022',
++            'RAV4 2023-25': 'TOYOTA_RAV4_TSS2_2023',
 +            'RAV4 Hybrid 2016': 'TOYOTA_RAV4H',
 +            'RAV4 Hybrid 2017-18': 'TOYOTA_RAV4H',
 +            'RAV4 Hybrid 2019-21': 'TOYOTA_RAV4_TSS2',
-+            'RAV4 Hybrid 2022  (Torque)': 'TOYOTA_RAV4_TSS2_2022',
-+            'RAV4 Hybrid 2023-25  (Angle)': 'TOYOTA_RAV4_TSS2_2023',
++            'RAV4 Hybrid 2022': 'TOYOTA_RAV4_TSS2_2022',
++            'RAV4 Hybrid 2023-25': 'TOYOTA_RAV4_TSS2_2023',
 +            'RAV4 Prime 2021-23': 'TOYOTA_RAV4_PRIME',
 +            'Sienna 2018-20': 'TOYOTA_SIENNA',
 +            'Sienna 2021-26': 'TOYOTA_SIENNA_4TH_GEN',
