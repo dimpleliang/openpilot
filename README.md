@@ -22,3 +22,4 @@ For workstation testing, run test_bsm.py with PYTHONPATH pointing to the patched
 
 ## 行駛警示與通知中文化
 介面語言為繁體中文時，行駛中的警示（變換車道、接手控制、校正等）與熄火時的通知會顯示中文。只改畫面顯示，selfdrived 發出的原文與行車紀錄維持英文。對照表在 app_zh-CHT.po，沒有對照的文字照原文顯示。只涵蓋 3X 介面，未經實機驗證。
+openpilot 內附的繁體中文字型只含原廠介面用到的 449 個字，缺的字會顯示成問號，因此安裝時會換成 twassets/NotoSansCJKtc-Regular.otf（Noto Sans CJK TC 的子集，授權見 LICENSE-NotoSansCJK）。之後新增中文字串時，字必須同時出現在 app_zh-CHT.po 並重新製作這個字型。

@@ -128,8 +128,13 @@ fi
 sha256sum -c "$root/updater.sha256" --quiet
 # Driving alerts and offroad notices in Traditional Chinese (display only, logs stay English).
 if ! sha256sum -c "$root/alerts-zh.sha256" --quiet >/dev/null 2>&1; then
-  git apply --check "$root/alerts-zh.patch"
-  git apply "$root/alerts-zh.patch"
+  if ! grep -v '  openpilot/selfdrive/assets/fonts/' "$root/alerts-zh.sha256" | sha256sum -c - --quiet >/dev/null 2>&1; then
+    git apply --check "$root/alerts-zh.patch"
+    git apply "$root/alerts-zh.patch"
+  fi
+  # The stock Traditional Chinese font only holds the characters of the stock UI text;
+  # this one adds the characters of the translated alerts and the vehicle picker.
+  cp "$root/twassets/NotoSansCJKtc-Regular.otf" openpilot/selfdrive/assets/fonts/
 fi
 sha256sum -c "$root/alerts-zh.sha256" --quiet
 touch .git/ars510-ready
