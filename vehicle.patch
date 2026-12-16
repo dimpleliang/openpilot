@@ -34,7 +34,7 @@ index b57a9fe..44654e1 100644
      {"IsMetric", {PERSISTENT, BOOL}},
      {"IsOffroad", {CLEAR_ON_MANAGER_START, BOOL}},
 diff --git a/openpilot/selfdrive/car/card.py b/openpilot/selfdrive/car/card.py
-index cefc255..44f87de 100644
+index cefc255..7de715f 100644
 --- a/openpilot/selfdrive/car/card.py
 +++ b/openpilot/selfdrive/car/card.py
 @@ -20,6 +20,7 @@ from opendbc.car.car_helpers import get_car, interfaces
@@ -45,7 +45,7 @@ index cefc255..44f87de 100644
  
  REPLAY = "REPLAY" in os.environ
  
-@@ -93,17 +94,19 @@ class Car:
+@@ -93,17 +94,22 @@ class Car:
        alpha_long_allowed = self.params.get_bool("AlphaLongitudinalEnabled")
  
        cached_params = None
@@ -63,16 +63,19 @@ index cefc255..44f87de 100644
  
        # continue onto next fingerprinting step in pandad
        self.params.put_bool("FirmwareQueryDone", True, block=True)
++      if selection.status == "manual_passive":
++        # card's passive path installs noOutput and skips CI.init/CI.apply.
++        self.CP.dashcamOnly = True
 +      selection.report(self.CP)
      else:
        assert RI is not None
        self.CI, self.CP = CI, CI.CP
 diff --git a/openpilot/selfdrive/car/vehicle_selection.py b/openpilot/selfdrive/car/vehicle_selection.py
 new file mode 100644
-index 0000000..eb349b9
+index 0000000..78f6812
 --- /dev/null
 +++ b/openpilot/selfdrive/car/vehicle_selection.py
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,51 @@
 +"""Record the unmodified fingerprint separately from a firmware-verified selection."""
 +import json
 +import os
@@ -97,6 +100,10 @@ index 0000000..eb349b9
 +    self.auto = str(candidate or "")
 +    if not self.request:
 +      return None
++    # Cross-generation RAV4 selections load a real platform in passive mode only.
++    if {self.auto, self.request} == {"TOYOTA_RAV4_TSS2_2022", "TOYOTA_RAV4_TSS2_2023"}:
++      self.status = "manual_passive"
++      return self.request
 +    self.status = "rejected"
 +    if self.request not in FW_VERSIONS or not fw or (candidate and candidate != self.request):
 +      return None
@@ -444,10 +451,10 @@ index 0000000..bab6ff6
 +                'e-Golf 2014-20': 'VOLKSWAGEN_GOLF_MK7'}}
 diff --git a/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py b/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py
 new file mode 100644
-index 0000000..145eb6d
+index 0000000..5970b39
 --- /dev/null
 +++ b/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,95 @@
 +"""Brand and platform picker for the 3X developer settings."""
 +import json
 +import time
@@ -512,8 +519,11 @@ index 0000000..145eb6d
 +    if not self.info:
 +      return local("待確認", "Pending")
 +    if self.info.get("request") != self.request:
++      if {self.request, self.info.get("auto")} == {"TOYOTA_RAV4_TSS2_2022", "TOYOTA_RAV4_TSS2_2023"}:
++        return local("下次啟用測試 / 無控制輸出", "Next start: test only")
 +      return local("下回啟用時確認", "Check next start")
-+    states = {"rejected": ("未通過檢查 / 自動", "Mismatch / Automatic"), "manual": ("手動", "Manual"),
++    states = {"manual_passive": ("手動測試 / 無控制輸出", "Manual test / No output"),
++              "rejected": ("未通過檢查 / 自動", "Mismatch / Automatic"), "manual": ("手動", "Manual"),
 +              "external": ("指定車型", "External"), "auto": ("自動", "Automatic")}
 +    return local(*states.get(self.info.get("status"), ("待確認", "Pending")))
 +
