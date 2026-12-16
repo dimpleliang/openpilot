@@ -121,6 +121,11 @@ if ! sha256sum -c "$root/observer.sha256" --quiet >/dev/null 2>&1; then
   if echo '4116c397b61faefef98c3a2cdd4c0a0f25e854b9fc3fd386f98dd75c39a89273  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
     git apply --check "$root/observer-red-upgrade.patch"
     git apply "$root/observer-red-upgrade.patch"
+  fi
+  # All-red markers (fresh or just migrated above) get the own-lane / other-lane colours.
+  if echo 'd667ccd4632e613e82dc35d7e7bd0f0cbbf87fbb388c57e7a844d953ae93be96  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
+    git apply --check "$root/observer-lane-upgrade.patch"
+    git apply "$root/observer-lane-upgrade.patch"
   else
     git apply --check "$root/observer.patch"
     git apply "$root/observer.patch"

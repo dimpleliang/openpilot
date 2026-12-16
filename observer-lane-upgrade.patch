@@ -1,0 +1,25 @@
+diff --git a/openpilot/selfdrive/ui/onroad/model_renderer.py b/openpilot/selfdrive/ui/onroad/model_renderer.py
+index e72bd49..0ebb139 100644
+--- a/openpilot/selfdrive/ui/onroad/model_renderer.py
++++ b/openpilot/selfdrive/ui/onroad/model_renderer.py
+@@ -126,6 +126,8 @@ class ModelRenderer(Widget):
+         return
+       for d, y in points[:8]:
+         z = float(np.interp(d, path[:, 0], path[:, 2]))
++        # own lane: within 1.8 m of the model path at that distance (radar y is left positive, the path right positive)
++        own_lane = abs(-y - float(np.interp(d, path[:, 0], path[:, 1]))) < 1.8
+         pt = self._map_to_screen(d, -y, z + self._path_offset_z)
+         if pt is None:
+           continue
+@@ -134,7 +136,10 @@ class ModelRenderer(Widget):
+         if not (rect.x + 38 < x < rect.x + rect.width - 38 and rect.y + 80 < cy < rect.y + rect.height - 190):
+           continue
+         v = [rl.Vector2(x + dx, cy + dy) for dx, dy in ((0,-18),(18,0),(0,18),(-18,0),(0,-18))]
+-        for width, color in ((9, rl.Color(40, 6, 6, 200)), (5, rl.Color(255, 48, 48, 255))):
++        # red in the own lane, cyan in the other lanes; a dark outline keeps both readable on bright road
++        line = rl.Color(255, 48, 48, 255) if own_lane else rl.Color(72, 224, 245, 255)
++        edge = rl.Color(40, 6, 6, 200) if own_lane else rl.Color(5, 26, 33, 200)
++        for width, color in ((9, edge), (5, line)):
+           for start, end in zip(v, v[1:]):
+             rl.draw_line_ex(start, end, width, color)
+     except (OSError, ValueError, TypeError, OverflowError):
