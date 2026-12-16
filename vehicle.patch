@@ -34,7 +34,7 @@ index b57a9fe..44654e1 100644
      {"IsMetric", {PERSISTENT, BOOL}},
      {"IsOffroad", {CLEAR_ON_MANAGER_START, BOOL}},
 diff --git a/openpilot/selfdrive/car/card.py b/openpilot/selfdrive/car/card.py
-index cefc255..7de715f 100644
+index cefc255..1f478b0 100644
 --- a/openpilot/selfdrive/car/card.py
 +++ b/openpilot/selfdrive/car/card.py
 @@ -20,6 +20,7 @@ from opendbc.car.car_helpers import get_car, interfaces
@@ -45,13 +45,13 @@ index cefc255..7de715f 100644
  
  REPLAY = "REPLAY" in os.environ
  
-@@ -93,17 +94,22 @@ class Car:
+@@ -93,17 +94,20 @@ class Car:
        alpha_long_allowed = self.params.get_bool("AlphaLongitudinalEnabled")
  
        cached_params = None
--      cached_params_raw = self.params.get("CarParamsCache")
 +      selection = VehicleSelection(self.params)
-+      cached_params_raw = None if selection.request else self.params.get("CarParamsCache")
++      # The cache only supplies VIN and firmware; a manual selection is applied on top of it.
+       cached_params_raw = self.params.get("CarParamsCache")
        if cached_params_raw is not None:
          with car.CarParams.from_bytes(cached_params_raw) as _cached_params:
            cached_params = _cached_params
@@ -63,25 +63,24 @@ index cefc255..7de715f 100644
  
        # continue onto next fingerprinting step in pandad
        self.params.put_bool("FirmwareQueryDone", True, block=True)
-+      if selection.status == "manual_passive":
-+        # card's passive path installs noOutput and skips CI.init/CI.apply.
-+        self.CP.dashcamOnly = True
 +      selection.report(self.CP)
      else:
        assert RI is not None
        self.CI, self.CP = CI, CI.CP
 diff --git a/openpilot/selfdrive/car/vehicle_selection.py b/openpilot/selfdrive/car/vehicle_selection.py
 new file mode 100644
-index 0000000..78f6812
+index 0000000..af5100c
 --- /dev/null
 +++ b/openpilot/selfdrive/car/vehicle_selection.py
-@@ -0,0 +1,51 @@
-+"""Record the unmodified fingerprint separately from a firmware-verified selection."""
+@@ -0,0 +1,42 @@
++"""Manual vehicle selection, sunnypilot style: the selected platform is used as chosen.
++
++The unmodified automatic fingerprint is still recorded so the settings page can show both.
++"""
 +import json
 +import os
-+from opendbc.car.fingerprints import FW_VERSIONS
-+from opendbc.car.fw_versions import build_fw_dict, match_fw_to_car_exact, MODEL_TO_BRAND
 +from opendbc.car.structs import CarParams
++from opendbc.car.values import PLATFORMS
 +
 +
 +class VehicleSelection:
@@ -94,30 +93,19 @@ index 0000000..78f6812
 +    self.auto = ""
 +
 +  def choose(self, candidate, fw, source):
++    # Remember what automatic fingerprinting found, whatever happens next.
++    self.auto = str(candidate or "")
++    # FINGERPRINT in the environment keeps priority over the menu.
 +    if source == CarParams.FingerprintSource.fixed or os.getenv("FINGERPRINT"):
 +      self.status = "external"
 +      return None
-+    self.auto = str(candidate or "")
 +    if not self.request:
 +      return None
-+    # Cross-generation RAV4 selections load a real platform in passive mode only.
-+    if {self.auto, self.request} == {"TOYOTA_RAV4_TSS2_2022", "TOYOTA_RAV4_TSS2_2023"}:
-+      self.status = "manual_passive"
-+      return self.request
-+    self.status = "rejected"
-+    if self.request not in FW_VERSIONS or not fw or (candidate and candidate != self.request):
++    # Only a platform name unknown to this opendbc is refused; then automatic detection applies.
++    if self.request not in PLATFORMS:
++      self.status = "rejected"
 +      return None
-+    brand = MODEL_TO_BRAND[self.request]
-+    live = build_fw_dict(fw, filter_brand=brand)
-+    exact = match_fw_to_car_exact(live, match_brand=brand, log=False)
-+    if self.request not in exact:
-+      return None
-+    # Do not resolve ambiguity between different RAV4 steering generations.
-+    if {'TOYOTA_RAV4_TSS2_2022', 'TOYOTA_RAV4_TSS2_2023'} <= exact:
-+      return None
-+    eps = [(key[1:], versions) for key, versions in FW_VERSIONS[self.request].items() if key[0] == CarParams.Ecu.eps]
-+    if not eps or not all(live.get(addr) and live[addr].issubset(versions) for addr, versions in eps):
-+      return None
++    # No firmware or EPS check: the driver's choice is loaded with normal control output.
 +    self.status = "manual"
 +    return self.request
 +
@@ -451,10 +439,10 @@ index 0000000..bab6ff6
 +                'e-Golf 2014-20': 'VOLKSWAGEN_GOLF_MK7'}}
 diff --git a/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py b/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py
 new file mode 100644
-index 0000000..5970b39
+index 0000000..dd008a8
 --- /dev/null
 +++ b/openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,93 @@
 +"""Brand and platform picker for the 3X developer settings."""
 +import json
 +import time
@@ -518,12 +506,10 @@ index 0000000..5970b39
 +  def status(self):
 +    if not self.info:
 +      return local("待確認", "Pending")
++    # The selection is read once when the car starts, so a change shows up after the next start.
 +    if self.info.get("request") != self.request:
-+      if {self.request, self.info.get("auto")} == {"TOYOTA_RAV4_TSS2_2022", "TOYOTA_RAV4_TSS2_2023"}:
-+        return local("下次啟用測試 / 無控制輸出", "Next start: test only")
-+      return local("下回啟用時確認", "Check next start")
-+    states = {"manual_passive": ("手動測試 / 無控制輸出", "Manual test / No output"),
-+              "rejected": ("未通過檢查 / 自動", "Mismatch / Automatic"), "manual": ("手動", "Manual"),
++      return local("下次發動生效", "Applies next start")
++    states = {"rejected": ("車型無效 / 自動", "Unknown model / Automatic"), "manual": ("手動", "Manual"),
 +              "external": ("指定車型", "External"), "auto": ("自動", "Automatic")}
 +    return local(*states.get(self.info.get("status"), ("待確認", "Pending")))
 +

@@ -90,6 +90,16 @@ PREVIOUS_VEHICLE
   then
     git apply --check "$root/vehicle-passive-upgrade.patch"
     git apply "$root/vehicle-passive-upgrade.patch"
+  fi
+  # The passive-test picker (fresh or just migrated above) becomes the direct manual selector.
+  if sha256sum -c --quiet - >/dev/null 2>&1 <<'PASSIVE_VEHICLE'
+b419b40c5e59fdb9dd9cd12720b889af5f3ddf152108fd9080aea306bc599449  openpilot/selfdrive/car/card.py
+25124f04bdb49baf74f3b8a1394cd40602e5c45598bf2208ba16e9cf15e581ba  openpilot/selfdrive/car/vehicle_selection.py
+fd33e6ebb78f3daab3137369370be81c9c8ccbf9d0eb8c2ed0c51f72682dfa00  openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py
+PASSIVE_VEHICLE
+  then
+    git apply --check "$root/vehicle-sp-upgrade.patch"
+    git apply "$root/vehicle-sp-upgrade.patch"
   else
     git apply --check "$root/vehicle.patch"
     git apply "$root/vehicle.patch"
