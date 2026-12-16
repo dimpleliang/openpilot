@@ -78,7 +78,8 @@ if ! sha256sum -c "$root/edges.sha256" --quiet >/dev/null 2>&1; then
   git apply "$root/edges.patch"
 fi
 sha256sum -c "$root/edges.sha256" --quiet
-grep -v '  openpilot/selfdrive/ui/onroad/augmented_road_view.py$' "$root/zh-tw.sha256" | sha256sum -c - --quiet
+# The translation file is extended later by alerts-zh.patch and verified there.
+grep -vE '  openpilot/selfdrive/ui/(onroad/augmented_road_view\.py|translations/app_zh-CHT\.po)$' "$root/zh-tw.sha256" | sha256sum -c - --quiet
 grep -vE '  openpilot/system/manager/process_config\.py$|  openpilot/common/params_keys\.h$|  openpilot/(system/ui/lib/application|selfdrive/ui/onroad/augmented_road_view)\.py$' "$root/taiwan.sha256" | sha256sum -c - --quiet
 if ! sha256sum -c "$root/vehicle.sha256" --quiet >/dev/null 2>&1; then
   # Update an existing pinned runtime without reapplying the original picker.
@@ -125,6 +126,12 @@ if ! sha256sum -c "$root/updater.sha256" --quiet >/dev/null 2>&1; then
   git apply "$root/updater.patch"
 fi
 sha256sum -c "$root/updater.sha256" --quiet
+# Driving alerts and offroad notices in Traditional Chinese (display only, logs stay English).
+if ! sha256sum -c "$root/alerts-zh.sha256" --quiet >/dev/null 2>&1; then
+  git apply --check "$root/alerts-zh.patch"
+  git apply "$root/alerts-zh.patch"
+fi
+sha256sum -c "$root/alerts-zh.sha256" --quiet
 touch .git/ars510-ready
 if [[ "${1:-}" == --prepare-only ]]; then exit 0; fi
 if [[ -f .overlay_init ]]; then mv .overlay_init .git/legacy-overlay-init; fi

@@ -1,0 +1,794 @@
+diff --git a/openpilot/selfdrive/ui/lib/alert_text.py b/openpilot/selfdrive/ui/lib/alert_text.py
+new file mode 100644
+index 0000000..2d99df6
+--- /dev/null
++++ b/openpilot/selfdrive/ui/lib/alert_text.py
+@@ -0,0 +1,43 @@
++"""Show selfdrived alerts and offroad notices in the UI language.
++
++selfdrived publishes alert text in English and the logs keep it that way; only the
++text drawn on screen is translated, using the entries in the app_*.po file.
++"""
++import re
++from functools import lru_cache
++from openpilot.system.ui.lib.multilang import multilang
++
++# Alerts carrying a value at runtime. {} marks the value; the same string is the msgid in the .po file.
++TEMPLATES = [
++  "Drive above {} to engage", "Steer Assist Unavailable Below {}", "Calibrating: {}%", "Recalibrating: {}%",
++  "Drive Above {}", "{} minute Left", "{} minutes Left", "{}% full", "{}% used", "Speed Error: {} m/s",
++  "Remount Device (Pitch: {}°, Yaw: {}°)", "Angle offset too high (Offset: {}°)",
++  "Steering rack geometry may be off (Ratio: {})", "Check tires, pressure, or alignment (Factor: {})",
++  "{}% frames dropped", "Gas: {}%, Steer: {}%", "Driving Personality: {}", "{} hour", "{} hours",
++]
++PATTERNS = [(re.compile(re.escape(t).replace(r"\{\}", "(.+?)")), t) for t in TEMPLATES]
++
++
++@lru_cache(maxsize=512)
++def _localize(language: str, text: str) -> str:
++  table = multilang._translations
++  if text in table:
++    return table[text] or text
++  for pattern, template in PATTERNS:
++    match = pattern.fullmatch(text)
++    if match and table.get(template):
++      # a captured value may itself be a word with a translation, such as the personality name
++      return table[template].format(*(table.get(g) or g for g in match.groups()))
++  return text
++
++
++def localize_alert(text: str) -> str:
++  """Translate one alert line; text without a translation is returned unchanged."""
++  if not text or multilang.language == "en":
++    return text
++  return _localize(multilang.language, text)
++
++
++def display_width(text: str) -> int:
++  """Text length in Latin-letter widths: CJK characters count as two."""
++  return sum(2 if ord(c) > 0x2E7F else 1 for c in text)
+diff --git a/openpilot/selfdrive/ui/onroad/alert_renderer.py b/openpilot/selfdrive/ui/onroad/alert_renderer.py
+index 8c91dbf..8856a1a 100644
+--- a/openpilot/selfdrive/ui/onroad/alert_renderer.py
++++ b/openpilot/selfdrive/ui/onroad/alert_renderer.py
+@@ -4,6 +4,7 @@ from dataclasses import dataclass
+ from openpilot.cereal import messaging, log
+ from opendbc.car.structs import car
+ from openpilot.selfdrive.ui.ui_state import ui_state
++from openpilot.selfdrive.ui.lib.alert_text import localize_alert, display_width
+ from openpilot.common.hardware import COMMA_HARDWARE
+ from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, TextAlignmentVertical
+ from openpilot.system.ui.lib.multilang import tr
+@@ -102,7 +103,8 @@ def get_alert(sm: messaging.SubMaster) -> Alert | None:
+     return None
+ 
+   # Return current alert
+-  return Alert(text1=ss.alertText1, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
++  # selfdrived sends English; show it in the UI language (logs stay English)
++  return Alert(text1=localize_alert(ss.alertText1), text2=localize_alert(ss.alertText2), size=ss.alertSize.raw, status=ss.alertStatus.raw,
+                visual_alert=ss.alertHudVisual, alert_type=ss.alertType)
+ 
+ 
+@@ -161,7 +163,8 @@ class AlertRenderer(Widget):
+       self._draw_centered(alert.text2, rect, self.font_regular, ALERT_FONT_SMALL, center_y=False)
+ 
+     else:
+-      is_long = len(alert.text1) > 15
++      # width based, since a Chinese character is about twice as wide as a Latin letter
++      is_long = display_width(alert.text1) > 15
+       font_size1 = 132 if is_long else 177
+ 
+       top_offset = 200 if is_long or '\n' in alert.text1 else 270
+diff --git a/openpilot/selfdrive/ui/translations/app_zh-CHT.po b/openpilot/selfdrive/ui/translations/app_zh-CHT.po
+index e422a02..e750e3e 100644
+--- a/openpilot/selfdrive/ui/translations/app_zh-CHT.po
++++ b/openpilot/selfdrive/ui/translations/app_zh-CHT.po
+@@ -798,3 +798,686 @@ msgstr[1] "{} 分鐘前"
+ msgid "✓ SUBSCRIBED"
+ msgstr "✓ 已訂閱"
+ 
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "AEB: Risk of Collision"
++msgstr "AEB：有碰撞風險"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Abnormal tire stiffness"
++msgstr "輪胎剛性異常"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Adaptive Cruise Disabled"
++msgstr "主動式定速已停用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Always keep hands on wheel and eyes on road"
++msgstr "請隨時手握方向盤並注意路況"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "BRAKE!"
++msgstr "煞車！"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Be ready to take over at any time"
++msgstr "請隨時準備接手"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Big Model Failed"
++msgstr "大型模型載入失敗"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Big Model Loading"
++msgstr "大型模型載入中"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Bookmark Saved"
++msgstr "已儲存書籤"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "CAN Bus Disconnected"
++msgstr "CAN 匯流排中斷"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "CAN Bus Disconnected: Check Connections"
++msgstr "CAN 匯流排中斷：請檢查接線"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "CAN Bus Disconnected: Likely Faulty Cable"
++msgstr "CAN 匯流排中斷：可能是線材故障"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Calibration Incomplete"
++msgstr "校正未完成"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Calibration Invalid"
++msgstr "校正無效"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Calibration Invalid: Remount Device & Recalibrate"
++msgstr "校正無效：請重新安裝裝置並校正"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Calibration in Progress"
++msgstr "校正進行中"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Camera Frame Rate Low"
++msgstr "鏡頭幀率過低"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Camera Frame Rate Low: Reboot Your Device"
++msgstr "鏡頭幀率過低：請重新啟動裝置"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Camera Malfunction"
++msgstr "鏡頭故障"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Camera Malfunction: Reboot Your Device"
++msgstr "鏡頭故障：請重新啟動裝置"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Cancel Pressed"
++msgstr "已按下取消"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Car Detected in Blindspot"
++msgstr "盲點有車"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Car in Blindspot"
++msgstr "盲點有車"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Car Not Ready"
++msgstr "車輛尚未就緒"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Car Unrecognized"
++msgstr "無法辨識車輛"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Changing Lanes"
++msgstr "變換車道中"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Communication Issue Between Processes"
++msgstr "程序間通訊異常"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Confirm Lane Change"
++msgstr "請確認變換車道"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Contact comma.ai/support"
++msgstr "請聯絡 comma.ai/support"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Controls Mismatch"
++msgstr "控制狀態不一致"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Cruise Canceled"
++msgstr "定速已取消"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Cruise Fault: Restart the Car"
++msgstr "定速故障：請重新發動車輛"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Cruise Fault: Restart the car to engage"
++msgstr "定速故障：重新發動車輛後才能啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Cruise Is Off"
++msgstr "定速未開啟"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Cruise was on at startup"
++msgstr "啟動時定速已開啟"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "DISENGAGE IMMEDIATELY"
++msgstr "請立即解除控制"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Dashcam Mode"
++msgstr "行車記錄模式"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Dashcam mode"
++msgstr "行車記錄模式"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Dashcam mode for unsupported car"
++msgstr "不支援的車輛，僅行車記錄模式"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Device Remount Detected: Recalibrating"
++msgstr "偵測到裝置重新安裝：重新校正中"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Disable your car's stock LKAS to engage"
++msgstr "請關閉原廠 LKAS 後再啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Door Open"
++msgstr "車門未關"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Drive to Calibrate"
++msgstr "請行駛以進行校正"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Driver Distracted"
++msgstr "駕駛分心"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Driver Unresponsive"
++msgstr "駕駛無反應"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Driving Model Lagging"
++msgstr "駕駛模型延遲"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Electronic Stability Control Active"
++msgstr "車身穩定系統作動中"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Electronic Stability Control Disabled"
++msgstr "車身穩定系統已關閉"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Emergency Braking: Risk of Collision"
++msgstr "緊急煞車：有碰撞風險"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Enable Adaptive Cruise to Engage"
++msgstr "請開啟主動式定速後再啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Enable Main Switch to Engage"
++msgstr "請開啟主開關後再啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Enable your car's LKAS to engage"
++msgstr "請開啟車輛的 LKAS 後再啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Ensure road ahead is clear"
++msgstr "請確認前方道路淨空"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Excessive Actuation"
++msgstr "控制輸出過大"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Fan Malfunction"
++msgstr "風扇故障"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Gear not D"
++msgstr "排檔不在 D 檔"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Harness Relay Malfunction"
++msgstr "線組繼電器故障"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Invalid LKAS setting"
++msgstr "LKAS 設定無效"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Joystick Mode"
++msgstr "搖桿模式"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "LKAS Fault: Restart the Car"
++msgstr "LKAS 故障：請重新發動車輛"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "LKAS Fault: Restart the car to engage"
++msgstr "LKAS 故障：重新發動車輛後才能啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Lane Departure Detected"
++msgstr "偵測到車道偏離"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Low Communication Rate Between Processes"
++msgstr "程序間通訊頻率過低"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Low Memory"
++msgstr "記憶體不足"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Low Memory: Reboot Your Device"
++msgstr "記憶體不足：請重新啟動裝置"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Model uncertain at this speed"
++msgstr "此車速下模型不確定"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Out of Storage"
++msgstr "儲存空間不足"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "PAY ATTENTION"
++msgstr "請注意路況"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Pay Attention"
++msgstr "請注意路況"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Pay Attention to Engage"
++msgstr "請注意路況後再啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Parking Brake Engaged"
++msgstr "駐車煞車作動中"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Pedal Pressed"
++msgstr "已踩下踏板"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Posenet Speed Invalid"
++msgstr "Posenet 速度無效"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Press Resume"
++msgstr "請按 RES 鍵"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Press Resume to Exit Brake Hold"
++msgstr "按 RES 鍵解除煞車保持"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Press Resume to Exit Standstill"
++msgstr "按 RES 鍵起步"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Press Set to Engage"
++msgstr "按 SET 鍵啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Process Not Running"
++msgstr "程序未執行"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Radar Error: Restart the Car"
++msgstr "雷達錯誤：請重新發動車輛"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Radar Temporarily Unavailable"
++msgstr "雷達暫時無法使用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Reboot your Device"
++msgstr "請重新啟動裝置"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Release Brake to Engage"
++msgstr "放開煞車後啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Remount Detected: Recalibrating"
++msgstr "偵測到重新安裝：重新校正中"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Restart the car to retry,\nsmall model is still available"
++msgstr "重新發動車輛以重試，\n小型模型仍可使用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Resume Driving Manually"
++msgstr "請恢復手動駕駛"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Reverse Gear"
++msgstr "倒車檔"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Reverse\nGear"
++msgstr "倒車檔"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Reverse"
++msgstr "倒車"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Risk of Collision"
++msgstr "有碰撞風險"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Seatbelt Unlatched"
++msgstr "安全帶未繫"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Security Key Not Available"
++msgstr "沒有安全金鑰"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Selfdrive Process Lagging: Reboot Your Device"
++msgstr "駕駛程序延遲：請重新啟動裝置"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Sensor Data Invalid"
++msgstr "感測器資料無效"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Sleep Detected"
++msgstr "偵測到睡意"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Slow down to engage"
++msgstr "請減速後再啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Speed Too High"
++msgstr "車速過高"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Speed too low"
++msgstr "車速過低"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Steer Left"
++msgstr "請向左轉動方向盤"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Steer Right"
++msgstr "請向右轉動方向盤"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Steer Left to Start Lane Change Once Safe"
++msgstr "確認安全後，向左輕轉方向盤開始變換車道"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Steer Right to Start Lane Change Once Safe"
++msgstr "確認安全後，向右輕轉方向盤開始變換車道"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Steer ratio mismatch"
++msgstr "轉向比不符"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Steering Assist Temporarily Unavailable"
++msgstr "轉向輔助暫時無法使用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Steering Pressed"
++msgstr "已轉動方向盤"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Steering Temporarily Unavailable"
++msgstr "轉向暫時無法使用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Steering misalignment detected"
++msgstr "偵測到方向盤偏移"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Stock AEB: Risk of Collision"
++msgstr "原廠 AEB：有碰撞風險"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Stock LKAS: Lane Departure Detected"
++msgstr "原廠 LKAS：偵測到車道偏離"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Switch to Traffic-Aware Cruise Control to engage"
++msgstr "請切換至主動巡航控制後再啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "System Initializing"
++msgstr "系統初始化中"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "System Lagging"
++msgstr "系統延遲"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "System Overheated"
++msgstr "系統過熱"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "TAKE CONTROL"
++msgstr "請接手控制"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Take Control"
++msgstr "請接手控制"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "take control"
++msgstr "請接手控制"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Toggle stock LKAS on or off to engage"
++msgstr "請切換原廠 LKAS 開關後再啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Too Distracted"
++msgstr "分心次數過多"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Touch Steering Wheel"
++msgstr "請輕觸方向盤"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Touch Steering Wheel: No Face Detected"
++msgstr "請輕觸方向盤：未偵測到臉部"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Turn Exceeds Steering Limit"
++msgstr "彎道超出轉向極限"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "turn exceeds limit"
++msgstr "彎道超出極限"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Unavailable Until Restart"
++msgstr "重新發動前無法使用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Unknown Vehicle Variant"
++msgstr "未知的車輛款式"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Vehicle Sensors Calibrating"
++msgstr "車輛感測器校正中"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Vehicle Sensors Invalid"
++msgstr "車輛感測器無效"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Vehicle Steering Time Limit"
++msgstr "車輛轉向時間已達上限"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "WARNING: This branch is not tested"
++msgstr "警告：此分支未經測試"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "locationd Temporary Error"
++msgstr "locationd 暫時性錯誤"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "paramsd Temporary Error"
++msgstr "paramsd 暫時性錯誤"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "openpilot Canceled"
++msgstr "openpilot 已取消"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "openpilot will disengage"
++msgstr "openpilot 即將解除"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "longitudinal"
++msgstr "縱向"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "lateral"
++msgstr "橫向"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Drive above {} to engage"
++msgstr "車速高於 {} 才能啟用"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Steer Assist Unavailable Below {}"
++msgstr "車速低於 {} 時無轉向輔助"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Calibrating: {}%"
++msgstr "校正中：{}%"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Recalibrating: {}%"
++msgstr "重新校正中：{}%"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Drive Above {}"
++msgstr "請以高於 {} 的車速行駛"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "{} minute Left"
++msgstr "剩餘 {} 分鐘"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "{} minutes Left"
++msgstr "剩餘 {} 分鐘"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "{}% full"
++msgstr "已使用 {}%"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "{}% used"
++msgstr "已使用 {}%"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Speed Error: {} m/s"
++msgstr "速度誤差：{} m/s"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Remount Device (Pitch: {}°, Yaw: {}°)"
++msgstr "請重新安裝裝置（俯仰：{}°，偏擺：{}°）"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Angle offset too high (Offset: {}°)"
++msgstr "角度偏移過大（偏移：{}°）"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Steering rack geometry may be off (Ratio: {})"
++msgstr "轉向機構幾何可能有誤（轉向比：{}）"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Check tires, pressure, or alignment (Factor: {})"
++msgstr "請檢查輪胎、胎壓或定位（係數：{}）"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "{}% frames dropped"
++msgstr "掉幀 {}%"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Gas: {}%, Steer: {}%"
++msgstr "油門：{}%，轉向：{}%"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Driving Personality: {}"
++msgstr "駕駛風格：{}"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "{} hour"
++msgstr "{} 小時"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "{} hours"
++msgstr "{} 小時"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Device overheated. The system is cooling down before starting. Current internal component temperature: %1."
++msgstr "裝置過熱。系統啟動前正在降溫。目前內部元件溫度：%1。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Update check needed. Connect to the internet to check for updates. If you don't connect, openpilot won't engage in %1."
++msgstr "需要檢查更新。請連上網路以檢查更新。若未連線，openpilot 將在 %1 後無法啟用。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Connect to the internet. openpilot won't automatically start until it connects to the internet to check for updates."
++msgstr "請連上網路。openpilot 必須連網檢查更新後才會自動啟動。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Update failed. Ensure the software is correctly installed. Uninstall and re-install if this error persists, or reflash the device at flash.comma.ai."
++msgstr "更新失敗。請確認軟體已正確安裝。若持續發生，請解除安裝後重新安裝，或到 flash.comma.ai 重新刷寫裝置。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Chestnut detected! Switch to the nightly-chestnut branch to use chestnut-class models."
++msgstr "偵測到 Chestnut！請切換到 nightly-chestnut 分支以使用 chestnut 等級的模型。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Chestnut model error. Restart the car to retry."
++msgstr "Chestnut 模型錯誤。請重新發動車輛以重試。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Chestnut not detected. Check USB and 12V connections, then restart the car."
++msgstr "未偵測到 Chestnut。請檢查 USB 與 12V 接線後重新發動車輛。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Chestnut overheated. Ensure good airflow."
++msgstr "Chestnut 過熱。請保持通風良好。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Chestnut update failed. Check the USB cable."
++msgstr "Chestnut 更新失敗。請檢查 USB 線。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Chestnut USB link is slow. Check the USB cable. The current speed is %1."
++msgstr "Chestnut 的 USB 連線速度過慢。請檢查 USB 線。目前速度為 %1。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Device not registered. This device failed to register with comma.ai, so it won't connect or upload to comma.ai servers and receives no support. If you purchased it at comma.ai/shop, open a ticket at comma.ai/support."
++msgstr "裝置未註冊。此裝置未能向 comma.ai 註冊，因此不會連線或上傳到 comma.ai 伺服器，也無法獲得支援。若您是在 comma.ai/shop 購買，請到 comma.ai/support 提出申請。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Uploads ignored. Uploads are being ignored due to a potential safety policy violation. Contact comma.ai/support if you believe this was made in error."
++msgstr "上傳已被忽略。由於可能違反安全政策，上傳內容已被忽略。若您認為有誤，請聯絡 comma.ai/support。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Car not recognized. openpilot was unable to identify your car. It's either unsupported or its ECUs are not recognized. Please submit a pull request to add the firmware versions to the proper vehicle. Need help? Join discord.comma.ai."
++msgstr "無法辨識車輛。openpilot 無法辨識您的車輛，可能是不支援的車款，或是 ECU 尚未被辨識。請提交 pull request 將韌體版本加入對應車款。需要協助請加入 discord.comma.ai。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Device mount changed. openpilot detected a change in the device's mounting position. Ensure the device is fully seated in the mount and the mount is firmly secured to the windshield."
++msgstr "裝置安裝位置改變。openpilot 偵測到裝置的安裝位置有變動。請確認裝置已完全卡入支架，且支架牢固貼在擋風玻璃上。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Poor driver visibility. Ensure the device has a clear view of the driver, which can be checked in the device settings. Extreme lighting conditions or unconventional mounting positions may also trigger this alert."
++msgstr "駕駛能見度不佳。請確認裝置能清楚看到駕駛，可在裝置設定中檢查。極端光線或非標準的安裝位置也可能觸發此提醒。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Excessive %1 actuation. This was detected on your last drive. Please contact comma.ai/support and share your device's Dongle ID for troubleshooting."
++msgstr "偵測到過大的%1控制輸出。這發生在您上一次的行駛中。請聯絡 comma.ai/support 並提供裝置的 Dongle ID 以便排查。"
++
++#: openpilot/selfdrive/selfdrived/alerts_offroad.json
++msgid "Finish setup. Pair your device with comma connect to view recent drives and bookmarked routes."
++msgstr "完成設定。將裝置與 comma connect 配對，即可檢視最近的行駛紀錄與書籤路段。"
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "Big Model Failed "
++msgstr "大型模型載入失敗 "
++
++#: openpilot/selfdrive/selfdrived/events.py
++msgid "pair to connect\nto view"
++msgstr "配對後即可\n檢視"
+diff --git a/openpilot/selfdrive/ui/widgets/offroad_alerts.py b/openpilot/selfdrive/ui/widgets/offroad_alerts.py
+index bb51490..4c344a3 100644
+--- a/openpilot/selfdrive/ui/widgets/offroad_alerts.py
++++ b/openpilot/selfdrive/ui/widgets/offroad_alerts.py
+@@ -10,6 +10,7 @@ from openpilot.system.ui.lib.multilang import tr
+ from openpilot.system.ui.lib.scroll_panel import GuiScrollPanel
+ from openpilot.system.ui.lib.text_measure import measure_text_cached
+ from openpilot.system.ui.lib.wrap_text import wrap_text
++from openpilot.selfdrive.ui.lib.alert_text import localize_alert
+ from openpilot.system.ui.widgets import Widget
+ from openpilot.system.ui.widgets.html_render import HtmlRenderer
+ from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
+@@ -218,7 +219,8 @@ class OffroadAlert(AbstractAlert):
+       alert_json = self.params.get(alert_data.key)
+ 
+       if alert_json:
+-        text = alert_json.get("text", "").replace("%1", alert_json.get("extra", ""))
++        # the stored notice and its extra value are English; translate both for display
++        text = localize_alert(alert_json.get("text", "")).replace("%1", localize_alert(alert_json.get("extra", "")))
+ 
+       alert_data.text = text
+       alert_data.visible = bool(text)

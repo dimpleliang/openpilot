@@ -19,3 +19,6 @@ For workstation testing, run test_bsm.py with PYTHONPATH pointing to the patched
 每秒約 8–10 筆保存在 /data/ars510_observer/tracks.jsonl 和 .1 至 .3，總量約 32 MiB。無影像、座標、VIN，自訂紀錄沒有上傳程式。空檔案 /data/ars510_log_off 可停止新紀錄，/data/ars510_observer_off 同時關閉觀察畫面。移除後下次啟動恢復。
 在電腦上對包含上述紀錄的目錄執行 python3 compare_radar.py DIRECTORY。時間以開機後秒數計，session 表示工作階段開始時間（Unix ns）。speed 為自車 m/s。objects 依序為 ID、前距 m、左偏 m、相對速度 m/s、週期年齡、存在度、實測旗標、對向旗標。vision 為模型前兩個前車假設（雷達座標前距、左偏、機率），acc 為 ACC 原始前車，fused 為融合後前車及是否使用雷達。age 是相對於物件清單的模型、融合及 ACC 資料時間差（秒）。null 可能表示資料不齊或過期。
 配對統計只比較同時段的 ACC 與視覺前車，排除時間相差超過 100 ms 的樣本。以信心 > 0.5、側向差 < 1.5 m、縱向差 < max(5 m, 25%) 篩選。配對僅供分析，不能當成物件真值、模型漏判率或煞車依據。
+
+## 行駛警示與通知中文化
+介面語言為繁體中文時，行駛中的警示（變換車道、接手控制、校正等）與熄火時的通知會顯示中文。只改畫面顯示，selfdrived 發出的原文與行車紀錄維持英文。對照表在 app_zh-CHT.po，沒有對照的文字照原文顯示。只涵蓋 3X 介面，未經實機驗證。

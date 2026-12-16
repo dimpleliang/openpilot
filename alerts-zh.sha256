@@ -1,0 +1,4 @@
+81aedf992183da1f2c777534c65a62b3bdf573305e72eced98251ae2e26963be  openpilot/selfdrive/ui/lib/alert_text.py
+9067d2181f8d68f867a18828146b6a375cf435d61b7b5765754eaf431f36ec2e  openpilot/selfdrive/ui/onroad/alert_renderer.py
+d7ca7c0148279f8fd83b8c34de72e3c0b34df126476c69c04a1da50d93248eea  openpilot/selfdrive/ui/translations/app_zh-CHT.po
+621fd56dc8930be8f5118d1b8ca0d277c7bb17c77cb4330f1f07d1a819d9d4ad  openpilot/selfdrive/ui/widgets/offroad_alerts.py
