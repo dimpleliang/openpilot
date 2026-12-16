@@ -81,8 +81,19 @@ sha256sum -c "$root/edges.sha256" --quiet
 grep -v '  openpilot/selfdrive/ui/onroad/augmented_road_view.py$' "$root/zh-tw.sha256" | sha256sum -c - --quiet
 grep -vE '  openpilot/system/manager/process_config\.py$|  openpilot/common/params_keys\.h$|  openpilot/(system/ui/lib/application|selfdrive/ui/onroad/augmented_road_view)\.py$' "$root/taiwan.sha256" | sha256sum -c - --quiet
 if ! sha256sum -c "$root/vehicle.sha256" --quiet >/dev/null 2>&1; then
-  git apply --check "$root/vehicle.patch"
-  git apply "$root/vehicle.patch"
+  # Update an existing pinned runtime without reapplying the original picker.
+  if sha256sum -c --quiet - >/dev/null 2>&1 <<'PREVIOUS_VEHICLE'
+3fab0d6125e00213d972c54d6d0f538df6ea8150a326b986b7784ed3ae6e4f58  openpilot/selfdrive/car/card.py
+f6782b7633d5fc8127010e573c840666baec9eadf51b80696fae10ef944bc775  openpilot/selfdrive/car/vehicle_selection.py
+54c883a0a307c0efb36dc835f505fd39498814fc2e38d23a063a76d501fe373b  openpilot/selfdrive/ui/layouts/settings/vehicle_picker.py
+PREVIOUS_VEHICLE
+  then
+    git apply --check "$root/vehicle-passive-upgrade.patch"
+    git apply "$root/vehicle-passive-upgrade.patch"
+  else
+    git apply --check "$root/vehicle.patch"
+    git apply "$root/vehicle.patch"
+  fi
 fi
 sha256sum -c "$root/vehicle.sha256" --quiet
 if ! sha256sum -c "$root/observer.sha256" --quiet >/dev/null 2>&1; then
