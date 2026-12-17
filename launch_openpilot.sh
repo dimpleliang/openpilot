@@ -81,7 +81,7 @@ sha256sum -c "$root/edges.sha256" --quiet
 # The translation file is extended later by alerts-zh.patch and verified there.
 grep -vE '  openpilot/selfdrive/ui/(onroad/augmented_road_view\.py|translations/app_zh-CHT\.po)$' "$root/zh-tw.sha256" | sha256sum -c - --quiet
 grep -vE '  openpilot/system/manager/process_config\.py$|  openpilot/common/params_keys\.h$|  openpilot/(system/ui/lib/application|selfdrive/ui/onroad/augmented_road_view)\.py$' "$root/taiwan.sha256" | sha256sum -c - --quiet
-# params_keys.h and developer.py are extended later by far-lead.patch and verified there.
+# params_keys.h and developer.py are extended later by far-lead.patch and sentry.patch and verified there.
 if ! grep -vE '  openpilot/(common/params_keys\.h|selfdrive/ui/layouts/settings/developer\.py)$' "$root/vehicle.sha256" | sha256sum -c - --quiet >/dev/null 2>&1; then
   # Update an existing pinned runtime without reapplying the original picker.
   if sha256sum -c --quiet - >/dev/null 2>&1 <<'PREVIOUS_VEHICLE'
@@ -117,7 +117,8 @@ SUFFIX_VEHICLE
   fi
 fi
 grep -vE '  openpilot/(common/params_keys\.h|selfdrive/ui/layouts/settings/developer\.py)$' "$root/vehicle.sha256" | sha256sum -c - --quiet
-if ! sha256sum -c "$root/observer.sha256" --quiet >/dev/null 2>&1; then
+# process_config.py is extended later by sentry.patch and verified there.
+if ! grep -v '  openpilot/system/manager/process_config\.py$' "$root/observer.sha256" | sha256sum -c - --quiet >/dev/null 2>&1; then
   # An installed observer with the cyan markers only needs the marker colour and size updated.
   if echo '4116c397b61faefef98c3a2cdd4c0a0f25e854b9fc3fd386f98dd75c39a89273  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
     git apply --check "$root/observer-red-upgrade.patch"
@@ -142,7 +143,7 @@ if ! sha256sum -c "$root/observer.sha256" --quiet >/dev/null 2>&1; then
     git apply "$root/observer.patch"
   fi
 fi
-sha256sum -c "$root/observer.sha256" --quiet
+grep -v '  openpilot/system/manager/process_config\.py$' "$root/observer.sha256" | sha256sum -c - --quiet
 if ! sha256sum -c "$root/updater.sha256" --quiet >/dev/null 2>&1; then
   git apply --check "$root/updater.patch"
   git apply "$root/updater.patch"
@@ -160,11 +161,18 @@ if ! sha256sum -c "$root/alerts-zh.sha256" --quiet >/dev/null 2>&1; then
 fi
 sha256sum -c "$root/alerts-zh.sha256" --quiet
 # Optional early response to a far, slower lead (param ArsFarLead in Developer settings, off by default).
-if ! sha256sum -c "$root/far-lead.sha256" --quiet >/dev/null 2>&1; then
+# params_keys.h and developer.py are extended again by sentry.patch and verified there.
+if ! grep -vE '  openpilot/(common/params_keys\.h|selfdrive/ui/layouts/settings/developer\.py)$' "$root/far-lead.sha256" | sha256sum -c - --quiet >/dev/null 2>&1; then
   git apply --check "$root/far-lead.patch"
   git apply "$root/far-lead.patch"
 fi
-sha256sum -c "$root/far-lead.sha256" --quiet
+grep -vE '  openpilot/(common/params_keys\.h|selfdrive/ui/layouts/settings/developer\.py)$' "$root/far-lead.sha256" | sha256sum -c - --quiet
+# Parking sentry, stage 1: cameras stay on for 30 minutes after ignition off (param ArsSentry, off by default).
+if ! sha256sum -c "$root/sentry.sha256" --quiet >/dev/null 2>&1; then
+  git apply --check "$root/sentry.patch"
+  git apply "$root/sentry.patch"
+fi
+sha256sum -c "$root/sentry.sha256" --quiet
 touch .git/ars510-ready
 if [[ "${1:-}" == --prepare-only ]]; then exit 0; fi
 if [[ -f .overlay_init ]]; then mv .overlay_init .git/legacy-overlay-init; fi
