@@ -1,13 +1,14 @@
 diff --git a/openpilot/common/params_keys.h b/openpilot/common/params_keys.h
 --- a/openpilot/common/params_keys.h
 +++ b/openpilot/common/params_keys.h
-@@ -63,6 +63,9 @@
+@@ -63,6 +63,10 @@
      {"VehicleSelection", {PERSISTENT, STRING}},
      {"VehicleDetection", {PERSISTENT, STRING}},
      {"TaiwanDefaultsApplied", {PERSISTENT, BOOL}},
 +    {"ArsFarLead", {PERSISTENT, BOOL}},
 +    {"ArsSentry", {PERSISTENT, BOOL}},
 +    {"ArsSentryUntil", {CLEAR_ON_MANAGER_START, FLOAT}},
++    {"ArsOptions", {PERSISTENT, JSON}},
      {"IsMetric", {PERSISTENT, BOOL}},
      {"IsOffroad", {CLEAR_ON_MANAGER_START, BOOL}},
      {"IsRhdDetected", {PERSISTENT, BOOL}},
@@ -51,7 +52,7 @@ diff --git a/openpilot/selfdrive/ui/layouts/settings/developer.py b/openpilot/se
 @@ -1,5 +1,6 @@
  import time
  from openpilot.common.params import Params
-+from openpilot.selfdrive.ui.layouts.settings.ars510_settings import build_toggles
++from openpilot.selfdrive.ui.layouts.settings.ars510_settings import Ars510Toggles
  from openpilot.selfdrive.ui.layouts.settings.vehicle_picker import VehiclePicker
  from openpilot.selfdrive.ui.widgets.ssh_key import ssh_key_item
  from openpilot.selfdrive.ui.ui_state import ui_state
@@ -60,23 +61,23 @@ diff --git a/openpilot/selfdrive/ui/layouts/settings/developer.py b/openpilot/se
      self._on_enable_ui_debug(self._params.get_bool("ShowDebugInfo"))
  
 +    # ars510: this branch's own switches live in ars510_settings.py
-+    self._ars510_toggles = build_toggles(self._params)
++    self._ars510 = Ars510Toggles(self._params)
 +
      self._picker = VehiclePicker(self._params)
      self._scroller = Scroller([
        *self._picker.items,
-+      *[item for _, item in self._ars510_toggles],
++      *self._ars510.items,
        self._adb_toggle,
        self._ssh_toggle,
        self._ssh_keys,
-@@ -154,6 +159,7 @@
-       ("LateralManeuverMode", self._lat_maneuver_toggle),
-       ("AlphaLongitudinalEnabled", self._alpha_long_toggle),
+@@ -156,6 +161,7 @@
        ("ShowDebugInfo", self._ui_debug_toggle),
-+      *self._ars510_toggles,
      ):
        item.action_item.set_state(self._params.get_bool(key))
++    self._ars510.refresh()
  
+   def _on_enable_ui_debug(self, state: bool):
+     self._params.put_bool("ShowDebugInfo", state, block=True)
 diff --git a/openpilot/system/hardware/hardwared.py b/openpilot/system/hardware/hardwared.py
 --- a/openpilot/system/hardware/hardwared.py
 +++ b/openpilot/system/hardware/hardwared.py

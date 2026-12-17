@@ -138,6 +138,11 @@ if ! grep -v '  openpilot/system/manager/process_config\.py$' "$root/observer.sh
   if echo '8b820eedcfdf53ab73c3a4a4b28c5653966dd9359cb7332138822746352ef32e  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
     git apply --check "$root/observer-edges-upgrade.patch"
     git apply "$root/observer-edges-upgrade.patch"
+  fi
+  # The observer gains the cut-in prediction (overlay: ars510_cutin.py) and the screen draws its marks.
+  if echo '45ab432ac51122f4b115e508024e257d6ec4628303bf8aed61b9215cdc060ee7  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
+    git apply --check "$root/observer-cutin-upgrade.patch"
+    git apply "$root/observer-cutin-upgrade.patch"
   else
     git apply --check "$root/observer.patch"
     git apply "$root/observer.patch"
@@ -170,6 +175,11 @@ if ! sha256sum -c "$root/hooks.sha256" --quiet >/dev/null 2>&1; then
   elif echo '939cfb63cc0f868916606533d9deeb2810852a92b10cbe6cda8ad97628fb466c  openpilot/selfdrive/ui/layouts/settings/developer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
     git apply --check "$root/hooks-from-farlead.patch"
     git apply "$root/hooks-from-farlead.patch"
+  fi
+  # The first overlay version (or one just moved over above): the settings hook changes and ArsOptions is added.
+  if echo '7668f961cdedca708deb35c93e1ff2c02a7119ce5e9fd3b31db1af8be9aeab86  openpilot/selfdrive/ui/layouts/settings/developer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
+    git apply --check "$root/hooks-options-upgrade.patch"
+    git apply "$root/hooks-options-upgrade.patch"
   else
     git apply --check "$root/hooks.patch"
     git apply "$root/hooks.patch"

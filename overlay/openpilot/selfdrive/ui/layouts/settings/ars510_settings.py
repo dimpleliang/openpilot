@@ -1,11 +1,13 @@
 """ars510: the settings switches of this branch's own features, kept out of the stock settings pages.
 
-The stock Developer page (developer.py) only calls build_toggles() and lists what it returns. To add a switch, add a line
-to TOGGLES here and its key to common/params_keys.h; nothing else in the UI has to change.
+The stock Developer page (developer.py) only creates Ars510Toggles, lists its items and calls refresh(). To add a
+switch, add a line to OPTIONS here; nothing else has to change (they are all stored in the one param ArsOptions, see
+common/ars510_options.py). TOGGLES are the older switches that have a param key of their own.
 
 Titles and descriptions may only use characters that are in both the bundled Traditional Chinese font and the
 translation file (the UI loads no other glyphs); a missing character shows as "?".
 """
+from openpilot.common.ars510_options import get_option, set_option
 from openpilot.system.ui.widgets.list_view import toggle_item
 
 # (param key, title, description). All off by default.
@@ -20,11 +22,32 @@ TOGGLES = [
 ]
 
 
-def build_toggles(params) -> list:
-  """One (param key, list item) pair per switch, in the shape the Developer page uses to refresh its toggles."""
-  out = []
-  for key, title, description in TOGGLES:
-    item = toggle_item(lambda t=title: t, description=lambda d=description: d, initial_state=params.get_bool(key),
-                       callback=lambda state, k=key: params.put_bool(k, state, block=True))
-    out.append((key, item))
-  return out
+# (option name in ArsOptions, title, description). All off by default.
+OPTIONS = [
+  # cut-in prediction, display only: selfdrive/car/ars510_cutin.py. The observer reads the option every 2 s.
+  ("cutin_mark", "切入預測標記",
+   "預測左右車道的車輛即將切入時，在畫面上以加大的標記顯示。僅顯示，不會控制油門或煞車。車速 60 km/h 以上才會標記。"),
+]
+
+
+class Ars510Toggles:
+  def __init__(self, params):
+    self._params = params
+    self._rows = []   # (list item, function that reads its stored state)
+    for key, title, description in TOGGLES:
+      self._add(title, description, lambda k=key: params.get_bool(k), lambda state, k=key: params.put_bool(k, state, block=True))
+    for name, title, description in OPTIONS:
+      self._add(title, description, lambda n=name: get_option(params, n), lambda state, n=name: set_option(params, n, state))
+
+  def _add(self, title, description, read, write):
+    item = toggle_item(lambda t=title: t, description=lambda d=description: d, initial_state=read(), callback=write)
+    self._rows.append((item, read))
+
+  @property
+  def items(self) -> list:
+    return [item for item, _ in self._rows]
+
+  def refresh(self):
+    """Mirror changes made elsewhere, as the Developer page does for its own switches."""
+    for item, read in self._rows:
+      item.action_item.set_state(read())

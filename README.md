@@ -44,12 +44,20 @@ openpilot 內附的繁體中文字型只含原廠介面用到的 449 個字，�
 
 這一階段只記錄，不辨識也不通知，用途是取得實際畫面來調整第二階段（前方紅色車輛、有人靠近車窗）。尚未實車驗證：熄火狀態下鏡頭的啟動與 30 分鐘後的關閉需要在車上確認。
 
+## 切入預測標記（僅顯示，預設關閉）
+設定 → 開發人員 →「切入預測標記」。開啟後，雷達觀察程式會對旁邊車道、靠近我車道的每一台車計算「3 秒內切入」的分數，分數 0.95 以上並維持 0.25 秒、且車速 60 km/h 以上時，行車畫面在該車位置多畫一個較大的黃色菱形。**只是畫面標記，不會影響油門、煞車或方向盤。**
+
+- 分數來自 300 棵小型決策樹（`ars510_cutin_model.npz`，206 KB），以這台車自己的 163 小時行車記錄訓練；裝置上以純 Python 計算，不需額外套件。
+- 以沒有參與訓練的路線（3,746 段、約 62 小時）重播這個模組的結果：共 109 次標記，51% 之後該車確實切入並留在我車道，另有 34% 該車靠到距我的路徑 1.3 m 內但沒有留下，15%（16 次）什麼都沒發生。這些路線上 151 次真實切入中標記到 55 次（36%），中位數比跨線早 1.1 秒、比 openpilot 把它當成前車早 1.7 秒。
+- 訓練資料來自 sunnypilot 分支的行車模型；本分支模型的路徑與車道線是否有差異尚未比對，實車的準確度要以畫面觀察為準。
+- 預測失敗或模型檔讀不到時只會停用預測，雷達標記照常顯示。
+
 ## 結構：自有檔案與掛接（升級官方版本時先看這裡）
 這個分支新增的功能分成兩部分交付：
 
-- `overlay/`：我們自己的檔案，路徑與安裝後相同，開機時原樣複製過去並以 `overlay.sha256` 驗證。修改這些檔案不需要補丁，也不需要為已安裝的版本寫升級步驟。目前有 `selfdrive/controls/lib/ars510_far_rules.py`、`system/sentryd.py`、`selfdrive/ui/layouts/settings/ars510_settings.py`。
+- `overlay/`：我們自己的檔案，路徑與安裝後相同，開機時原樣複製過去並以 `overlay.sha256` 驗證。修改這些檔案不需要補丁，也不需要為已安裝的版本寫升級步驟。目前有 `selfdrive/controls/lib/ars510_far_rules.py`、`system/sentryd.py`、`selfdrive/ui/layouts/settings/ars510_settings.py`、`common/ars510_options.py`、`selfdrive/car/ars510_cutin.py` 與其模型檔、`selfdrive/ui/onroad/ars510_cutin_ui.py`。
 - `hooks.patch`：在官方檔案裡加的少數幾行，作用只是呼叫上面的檔案，以 `hooks.sha256` 驗證。涉及五個檔案：`common/params_keys.h`（參數鍵）、`selfdrive/controls/lib/longitudinal_planner.py`（呼叫遠距規則）、`selfdrive/ui/layouts/settings/developer.py`（列出開關）、`system/hardware/hardwared.py`（停車監視期間不進省電）、`system/manager/process_config.py`（註冊 sentryd 與鏡頭條件）。
 
-新增一個開關：在 `overlay/.../ars510_settings.py` 的 `TOGGLES` 加一行，並在 `hooks.patch` 的 `params_keys.h` 加一個鍵。
+新增一個開關：在 `overlay/.../ars510_settings.py` 的 `OPTIONS` 加一行即可。這類開關全部存在同一個參數 `ArsOptions`（JSON），以 `common/ars510_options.py` 的 `get_option()` 讀取，不需要再改 `params_keys.h` 或任何補丁。（`TOGGLES` 是較早、各自有參數鍵的開關。）
 
-升級到新的官方版本時，`overlay/` 可以原樣沿用，需要重做的是 `hooks.patch` 與其餘仍以補丁交付的部分（ARS510、台灣在地化、選車、雷達標記、警示中文化、更新器），並重新產生各 `.sha256`。`hooks-from-farlead.patch` 與 `hooks-from-sentry.patch` 只用來把 16108d9、f3f1e5d、a19924a 這三個已安裝版本轉到新結構，之後的版本可以移除。
+升級到新的官方版本時，`overlay/` 可以原樣沿用，需要重做的是 `hooks.patch` 與其餘仍以補丁交付的部分（ARS510、台灣在地化、選車、雷達標記、警示中文化、更新器），並重新產生各 `.sha256`。`hooks-from-farlead.patch` 與 `hooks-from-sentry.patch` 只用來把 16108d9、f3f1e5d、a19924a 這三個已安裝版本轉到新結構，之後的版本可以移除。`hooks-options-upgrade.patch` 與 `observer-cutin-upgrade.patch` 則是把 5a6575f 轉到目前版本。

@@ -1,0 +1,199 @@
+diff --git a/openpilot/selfdrive/car/ars_observer.py b/openpilot/selfdrive/car/ars_observer.py
+--- a/openpilot/selfdrive/car/ars_observer.py
++++ b/openpilot/selfdrive/car/ars_observer.py
+@@ -1,4 +1,7 @@
+-"""Read-only ARS510 object list. Never publishes on the openpilot message bus."""
++"""Read-only ARS510 object list. Never publishes on the openpilot message bus.
++
++With the option cutin_mark on (Developer settings), it also runs the cut-in prediction (ars510_cutin.py) and writes the
++cars to mark to CUTIN for the driving screen. That is display only as well."""
+ import json
+ import math
+ import os
+@@ -7,11 +10,12 @@
+ from logging.handlers import RotatingFileHandler
+ import logging
+ 
+-from opendbc.car.toyota.ars510.constants import RADAR_BUS, RADAR_FAULT_ADDR, ID80_ADDR
++from opendbc.car.toyota.ars510.constants import CAR_BUS, RADAR_BUS, RADAR_FAULT_ADDR, ID80_ADDR, TOYOTA_KINEMATICS_ADDR
+ from opendbc.car.toyota.ars510.interface import ALL_TRACKS_CONFIG, Ars510NativeRadarInterface
+ from opendbc.car.toyota.ars510.support import RadarFaultFlag
+ 
+ SCREEN = Path('/dev/shm/ars510_objects.json')
++CUTIN = Path('/dev/shm/ars510_cutin.json')
+ DISABLE = Path('/data/ars510_observer_off')
+ NO_LOG = Path('/data/ars510_log_off')
+ LOG_DIR = Path('/data/ars510_observer')
+@@ -47,18 +51,25 @@
+               age=[age(k) for k in ('modelV2', 'radarState', 'radarTracks')])
+ 
+ 
+-def decode(decoder, frames, t):
++def decode(decoder, frames, t, slots=None):
++  """Returns (rows for the log / screen, the decoder's own points) of the last complete object list, or None."""
+   last = None
+   for f in frames:
+-    if f.src == RADAR_BUS and f.address == ID80_ADDR:
++    if slots is not None and f.src == CAR_BUS and f.address == TOYOTA_KINEMATICS_ADDR:
++      # my yaw rate (car bus), in bus order: the decoder needs it for the radar's lateral speed relative to my car
++      decoder.update_frame(t, f.src, f.address, bytes(f.dat))
++    elif f.src == RADAR_BUS and f.address == ID80_ADDR:
++      if slots is not None:
++        slots.clear()   # the cut-in prediction reads the decoded slots of exactly this record
+       packet = decoder.update_frame(t, f.src, f.address, bytes(f.dat))
+       if packet is not None:
+         last = packet
+   if last is None:
+     return None
++  raw = last['radarData']['points']
+   return [[p['trackId'], round(p['dRel'], 2), round(p['yRel'], 2), round(p['vRel'], 2), p['age'],
+            p['existence_pct'], int(p['measured']), int(p['oncoming_flag'])]
+-          for p in last['radarData']['points'] if all(math.isfinite(p[k]) for k in ('dRel', 'yRel', 'vRel'))]
++          for p in raw if all(math.isfinite(p[k]) for k in ('dRel', 'yRel', 'vRel'))], raw
+ 
+ 
+ def visible(points):
+@@ -67,12 +78,53 @@
+   return sorted(candidates)[:8]
+ 
+ 
++class Cutin:
++  """Glue between this process and ars510_cutin.CutinPredictor. Any error switches it off until the next start."""
++
++  def __init__(self, cloudlog):
++    import opendbc.car.toyota.ars510.interface as decoder_module
++    from openpilot.selfdrive.car.ars510_cutin import CutinPredictor
++    self.log = cloudlog
++    self.predictor = CutinPredictor()
++    self.slots = {}
++    original = decoder_module.decode_native_slot
++
++    def keep(slot, data):
++      obj = original(slot, data)
++      self.slots[slot] = obj
++      return obj
++    decoder_module.decode_native_slot = keep
++    self.temp = CUTIN.with_suffix('.tmp')
++    self.failed = False
++
++  def inputs(self, sm):
++    cs = sm['carState']
++    self.predictor.on_car_state(cs.vEgo, cs.leftBlinker or cs.rightBlinker)
++    if sm.updated['radarState']:
++      lead = sm['radarState'].leadOne
++      self.predictor.on_lead(lead.dRel, lead.yRel, lead.vRel, lead.radar)
++    if sm.updated['modelV2']:
++      m = sm['modelV2']
++      lines = [None, None]
++      if len(m.laneLines) >= 3 and len(m.laneLineProbs) >= 3:
++        lines = [(list(m.laneLines[i].x), list(m.laneLines[i].y), m.laneLineProbs[i]) for i in (1, 2)]
++      self.predictor.on_model(sm.logMonoTime['modelV2'] * 1e-9, list(m.position.x), list(m.position.y), lines[0], lines[1],
++                              int(m.meta.laneChangeState.raw))
++
++  def record(self, decoder, stamp, raw):
++    yaw = decoder._yaw[1] if getattr(decoder, '_yaw', None) else 0.
++    marks = self.predictor.update(stamp, raw, self.slots, yaw)
++    self.temp.write_text(json.dumps([stamp, marks]))
++    self.temp.replace(CUTIN)
++
++
+ def main():
+   from openpilot.cereal import messaging
+   from openpilot.common.params import Params
+   from opendbc.car.structs import CarParams
+   from opendbc.car.toyota.ars510_radar_interface import is_ars510
+   from openpilot.common.swaglog import cloudlog
++  from openpilot.common.ars510_options import get_option
+   os.nice(10)
+   params = Params()
+   raw = params.get('CarParams', block=True)
+@@ -89,12 +141,32 @@
+   last_log = -1.
+   last_fault = -1.
+   temp = SCREEN.with_suffix('.tmp')
++  cutin = None        # None: not started, False: failed, else a Cutin
++  cutin_on = False
++  next_option = 0.
+   while True:
+     try:
+       packets = messaging.drain_sock(sock, wait_for_one=True)
+       sm.update(0)
+       if not packets or not sm.valid['carState'] or not sm.alive['carState'] or not sm['carState'].canValid or DISABLE.exists():
+         continue
++      if time.monotonic() >= next_option:
++        next_option = time.monotonic() + 2.
++        cutin_on = cutin is not False and get_option(params, 'cutin_mark')
++        if cutin_on and cutin is None:
++          try:
++            cutin = Cutin(cloudlog)
++          except Exception as err:
++            cloudlog.warning(f'ARS510 cut-in prediction not started: {err}')
++            cutin, cutin_on = False, False
++        if not cutin_on:
++          CUTIN.unlink(missing_ok=True)
++      if cutin_on:
++        try:
++          cutin.inputs(sm)
++        except Exception as err:
++          cloudlog.warning(f'ARS510 cut-in prediction stopped: {err}')
++          cutin, cutin_on = False, False
+       points = None
+       for msg in packets:
+         t = msg.logMonoTime * 1e-9
+@@ -106,9 +178,15 @@
+             fault.update(bytes(f.dat))
+             last_fault = t
+         decoder.set_ego_speed(sm['carState'].vEgo, t)
+-        result = decode(decoder, frames, t)
++        result = decode(decoder, msg.can, t, cutin.slots) if cutin_on else decode(decoder, frames, t)
+         if result is not None:
+-          points, stamp = result, t
++          points, stamp = result[0], t
++          if cutin_on:
++            try:
++              cutin.record(decoder, t, result[1])
++            except Exception as err:
++              cloudlog.warning(f'ARS510 cut-in prediction stopped: {err}')
++              cutin, cutin_on = False, False
+       if points is None or fault.active or last_fault < 0 or t - last_fault > 0.5:
+         continue
+       temp.write_text(json.dumps([stamp, visible(points)]))
+diff --git a/openpilot/selfdrive/ui/onroad/model_renderer.py b/openpilot/selfdrive/ui/onroad/model_renderer.py
+--- a/openpilot/selfdrive/ui/onroad/model_renderer.py
++++ b/openpilot/selfdrive/ui/onroad/model_renderer.py
+@@ -5,6 +5,7 @@
+ import raylib_nb as rl
+ from dataclasses import dataclass, field
+ from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
++from openpilot.selfdrive.ui.onroad.ars510_cutin_ui import cutin_points
+ from openpilot.selfdrive.ui.ui_state import ui_state
+ from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
+ from openpilot.system.ui.widgets import Widget
+@@ -124,7 +125,11 @@
+         stamp, points = json.load(f)
+       if not 0 <= time.monotonic() - stamp < 0.25:
+         return
+-      for d, y in points[:8]:
++      # ars510: cars the cut-in prediction marks are drawn last, larger and amber (ars510_cutin_ui.py)
++      marked = cutin_points()
++      shown = len(points[:8])
++      for i, (d, y) in enumerate(list(points[:8]) + marked):
++        cut_in = i >= shown
+         z = float(np.interp(d, path[:, 0], path[:, 2]))
+         own_lane = self._in_own_lane(d, -y)  # radar y is left positive, the model right positive
+         pt = self._map_to_screen(d, -y, z + self._path_offset_z)
+@@ -134,10 +139,13 @@
+         cy = bottom - 36
+         if not (rect.x + 38 < x < rect.x + rect.width - 38 and rect.y + 80 < cy < rect.y + rect.height - 190):
+           continue
+-        v = [rl.Vector2(x + dx, cy + dy) for dx, dy in ((0,-18),(18,0),(0,18),(-18,0),(0,-18))]
++        r = 26 if cut_in else 18
++        v = [rl.Vector2(x + dx, cy + dy) for dx, dy in ((0,-r),(r,0),(0,r),(-r,0),(0,-r))]
+         # red in the own lane, cyan in the other lanes; a dark outline keeps both readable on bright road
+         line = rl.Color(255, 48, 48, 255) if own_lane else rl.Color(72, 224, 245, 255)
+         edge = rl.Color(40, 6, 6, 200) if own_lane else rl.Color(5, 26, 33, 200)
++        if cut_in:
++          line, edge = rl.Color(255, 176, 0, 255), rl.Color(40, 26, 0, 220)
+         for width, color in ((9, edge), (5, line)):
+           for start, end in zip(v, v[1:]):
+             rl.draw_line_ex(start, end, width, color)
