@@ -143,6 +143,11 @@ if ! grep -v '  openpilot/system/manager/process_config\.py$' "$root/observer.sh
   if echo '45ab432ac51122f4b115e508024e257d6ec4628303bf8aed61b9215cdc060ee7  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
     git apply --check "$root/observer-cutin-upgrade.patch"
     git apply "$root/observer-cutin-upgrade.patch"
+  fi
+  # Drawing of the cut-in marks moves out of the stock renderer into the overlay (ars510_cutin_ui.py).
+  if echo '0482b66e78472e897f82de7ea062e87f35a5cfcd371cff41bb34acf5b93c9483  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
+    git apply --check "$root/observer-mark-upgrade.patch"
+    git apply "$root/observer-mark-upgrade.patch"
   else
     git apply --check "$root/observer.patch"
     git apply "$root/observer.patch"

@@ -1,0 +1,45 @@
+diff --git a/openpilot/selfdrive/ui/onroad/model_renderer.py b/openpilot/selfdrive/ui/onroad/model_renderer.py
+--- a/openpilot/selfdrive/ui/onroad/model_renderer.py
++++ b/openpilot/selfdrive/ui/onroad/model_renderer.py
+@@ -5,7 +5,7 @@
+ import raylib_nb as rl
+ from dataclasses import dataclass, field
+ from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
+-from openpilot.selfdrive.ui.onroad.ars510_cutin_ui import cutin_points
++from openpilot.selfdrive.ui.onroad.ars510_cutin_ui import draw_cutin_marks
+ from openpilot.selfdrive.ui.ui_state import ui_state
+ from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
+ from openpilot.system.ui.widgets import Widget
+@@ -125,11 +125,7 @@
+         stamp, points = json.load(f)
+       if not 0 <= time.monotonic() - stamp < 0.25:
+         return
+-      # ars510: cars the cut-in prediction marks are drawn last, larger and amber (ars510_cutin_ui.py)
+-      marked = cutin_points()
+-      shown = len(points[:8])
+-      for i, (d, y) in enumerate(list(points[:8]) + marked):
+-        cut_in = i >= shown
++      for d, y in points[:8]:
+         z = float(np.interp(d, path[:, 0], path[:, 2]))
+         own_lane = self._in_own_lane(d, -y)  # radar y is left positive, the model right positive
+         pt = self._map_to_screen(d, -y, z + self._path_offset_z)
+@@ -139,16 +135,15 @@
+         cy = bottom - 36
+         if not (rect.x + 38 < x < rect.x + rect.width - 38 and rect.y + 80 < cy < rect.y + rect.height - 190):
+           continue
+-        r = 26 if cut_in else 18
+-        v = [rl.Vector2(x + dx, cy + dy) for dx, dy in ((0,-r),(r,0),(0,r),(-r,0),(0,-r))]
++        v = [rl.Vector2(x + dx, cy + dy) for dx, dy in ((0,-18),(18,0),(0,18),(-18,0),(0,-18))]
+         # red in the own lane, cyan in the other lanes; a dark outline keeps both readable on bright road
+         line = rl.Color(255, 48, 48, 255) if own_lane else rl.Color(72, 224, 245, 255)
+         edge = rl.Color(40, 6, 6, 200) if own_lane else rl.Color(5, 26, 33, 200)
+-        if cut_in:
+-          line, edge = rl.Color(255, 176, 0, 255), rl.Color(40, 26, 0, 220)
+         for width, color in ((9, edge), (5, line)):
+           for start, end in zip(v, v[1:]):
+             rl.draw_line_ex(start, end, width, color)
++      # ars510: cars the cut-in prediction marks; size, colour and placement live in ars510_cutin_ui.py
++      draw_cutin_marks(self, rect, rl)
+     except (OSError, ValueError, TypeError, OverflowError):
+       return
+ 
