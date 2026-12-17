@@ -169,8 +169,14 @@ fi
 grep -vE '  openpilot/(common/params_keys\.h|selfdrive/ui/layouts/settings/developer\.py)$' "$root/far-lead.sha256" | sha256sum -c - --quiet
 # Parking sentry, stage 1: cameras stay on for 30 minutes after ignition off (param ArsSentry, off by default).
 if ! sha256sum -c "$root/sentry.sha256" --quiet >/dev/null 2>&1; then
-  git apply --check "$root/sentry.patch"
-  git apply "$root/sentry.patch"
+  # An installed sentry without bursts only needs sentryd.py updated.
+  if echo '1c315d7bfef5970ad5e80cd37126201509c59846328dc67f074ff1b693df90c0  openpilot/system/sentryd.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
+    git apply --check "$root/sentry-burst-upgrade.patch"
+    git apply "$root/sentry-burst-upgrade.patch"
+  else
+    git apply --check "$root/sentry.patch"
+    git apply "$root/sentry.patch"
+  fi
 fi
 sha256sum -c "$root/sentry.sha256" --quiet
 touch .git/ars510-ready

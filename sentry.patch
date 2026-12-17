@@ -117,7 +117,7 @@ diff --git a/openpilot/system/sentryd.py b/openpilot/system/sentryd.py
 new file mode 100755
 --- /dev/null
 +++ b/openpilot/system/sentryd.py
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,384 @@
 +#!/usr/bin/env python3
 +"""ars510: parking sentry, stage 1 (recording only).
 +
@@ -128,6 +128,10 @@ new file mode 100755
 +every KEYFRAME_S, and writes one line per look to events.csv: how much of the picture moved, how much of the road
 +picture is red, and the driver-monitoring model's face probabilities. Nothing is recognised yet and nothing is sent
 +anywhere; the recordings are there to tune stage 2 (red vehicle ahead, a face at the window) on real pictures.
++
++Bursts: when the road picture changes, BURST_FRAMES pictures are taken BURST_INTERVAL_S apart and saved in grey at
++1/BURST_SCALE size. They are for telling a flashing warning lamp from a steady light by its rhythm, whatever its colour,
++which one picture a second cannot show.
 +
 +Switch: param ArsSentry (Developer settings), off by default.
 +
@@ -162,7 +166,12 @@ new file mode 100755
 +MOTION_DIFF = 10.              # change (0-255, any colour channel) of a block that counts as changed, after removing the common shift
 +MOTION_FRAC = 0.02             # share of changed blocks that counts as motion
 +REF_ALPHA = 0.05               # how fast the reference picture follows the scene
++BURST_FRAMES = 15              # pictures per burst (about 3 s)
++BURST_INTERVAL_S = 0.2
++BURST_GAP_S = 20.              # s between two bursts of one camera
++BURST_SCALE = 2                # burst pictures are 1/BURST_SCALE of the camera size, brightness only
 +SESSION_LIMIT_MB = 250
++BURST_SHARE = 0.6
 +TOTAL_LIMIT_MB = 2000
 +MIN_FREE_MB = 3000             # no pictures are saved with less free space than this
 +
@@ -181,19 +190,20 @@ new file mode 100755
 +  return 0. < left <= SENTRY_DURATION   # a value further ahead than a whole window is stale: ignore it
 +
 +
-+def png_bytes(rgb: np.ndarray) -> bytes:
-+  """Encode an (h, w, 3) uint8 picture as PNG with numpy and zlib only (no image library on the device)."""
-+  h, w, _ = rgb.shape
-+  flat = rgb.reshape(h, w * 3)
-+  raw = np.empty((h, 1 + w * 3), dtype=np.uint8)
++def png_bytes(img: np.ndarray) -> bytes:
++  """Encode an (h, w, 3) colour or (h, w) grey uint8 picture as PNG with numpy and zlib only (no image library on the device)."""
++  h, w = img.shape[:2]
++  c = 3 if img.ndim == 3 else 1
++  flat = img.reshape(h, w * c)
++  raw = np.empty((h, 1 + w * c), dtype=np.uint8)
 +  raw[:, 0] = 1                              # PNG filter 1 (Sub): each byte minus the same channel of the pixel to its left
-+  raw[:, 1:4] = flat[:, :3]
-+  raw[:, 4:] = flat[:, 3:] - flat[:, :-3]    # uint8 arithmetic wraps, as PNG wants
++  raw[:, 1:1 + c] = flat[:, :c]
++  raw[:, 1 + c:] = flat[:, c:] - flat[:, :-c]    # uint8 arithmetic wraps, as PNG wants
 +
 +  def chunk(tag: bytes, data: bytes) -> bytes:
 +    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 +
-+  return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
++  return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2 if c == 3 else 0, 0, 0, 0)) +
 +          chunk(b"IDAT", zlib.compress(raw.tobytes(), 3)) + chunk(b"IEND", b""))
 +
 +
@@ -214,6 +224,12 @@ new file mode 100755
 +  ys, us, vs = ys[:h, :w], us[:h, :w], vs[:h, :w]
 +  rgb = np.stack((ys + 1.13983 * vs, ys - 0.39465 * us - 0.58060 * vs, ys + 2.03211 * us), axis=-1)
 +  return rgb.clip(0, 255).astype(np.uint8)
++
++
++def small_grey(data, width: int, height: int, stride: int, uv_offset: int) -> np.ndarray:
++  """NV12 camera buffer -> brightness picture at 1/BURST_SCALE size."""
++  y = np.frombuffer(data, dtype=np.uint8)[:uv_offset].reshape(-1, stride)[:height, :width]
++  return block_mean(y, BURST_SCALE).astype(np.uint8)
 +
 +
 +def motion_grid(rgb: np.ndarray) -> np.ndarray:
@@ -238,6 +254,7 @@ new file mode 100755
 +    self.client = client
 +    self.ref: np.ndarray | None = None
 +    self.last_saved = -1e9
++    self.last_burst = -1e9
 +
 +  def look(self):
 +    """Returns (rgb, motion share) or None when there is no picture."""
@@ -256,6 +273,18 @@ new file mode 100755
 +    frac = float(np.mean(np.abs(d).max(axis=2) > MOTION_DIFF))
 +    self.ref += REF_ALPHA * (grid - self.ref)
 +    return rgb, frac
++
++
++  def burst(self, sleep) -> list[np.ndarray]:
++    """BURST_FRAMES brightness pictures, BURST_INTERVAL_S apart (blocks for about 3 s)."""
++    frames = []
++    for i in range(BURST_FRAMES):
++      if i:
++        sleep(BURST_INTERVAL_S)
++      buf = self.client.recv()
++      if buf is not None:
++        frames.append(small_grey(buf.data, buf.width, buf.height, buf.stride, buf.uv_offset))
++    return frames
 +
 +
 +class Session:
@@ -284,6 +313,21 @@ new file mode 100755
 +      cam.last_saved = now
 +    fl, fr = faces
 +    self.csv.write(f"{time.strftime('%H:%M:%S')},{since_off:.0f},{cam.name},{motion:.4f},{red:.4f},{fl},{fr},{tag},{fn}\n")
++
++  def record_burst(self, since_off: float, cam: Camera, frames: list[np.ndarray]):
++    # bursts may use BURST_SHARE of a session's space, so a busy street cannot crowd out the ordinary pictures
++    if not frames or self.bytes >= BURST_SHARE * SESSION_LIMIT_MB * 1e6 or free_mb(self.dir) <= MIN_FREE_MB:
++      return
++    stamp = time.strftime("%H%M%S")
++    for i, frame in enumerate(frames):
++      data = png_bytes(frame)
++      fn = f"{cam.name}_{stamp}_b{i:02d}.png"
++      tmp = os.path.join(self.dir, "." + fn)
++      with open(tmp, "wb") as f:
++        f.write(data)
++      os.replace(tmp, os.path.join(self.dir, fn))
++      self.bytes += len(data)
++    self.csv.write(f"{time.strftime('%H:%M:%S')},{since_off:.0f},{cam.name},,,,,burst:{len(frames)}x{BURST_INTERVAL_S}s,{cam.name}_{stamp}_b00.png\n")
 +
 +  def close(self, reason: str):
 +    self.csv.write(f"{time.strftime('%H:%M:%S')},,,,,,,end:{reason},\n")
@@ -318,12 +362,13 @@ new file mode 100755
 +class Sentry:
 +  """The state machine. Everything it needs from outside is passed in, so it can be run without a device."""
 +
-+  def __init__(self, params, make_cameras, root: str = SENTRY_DIR, clock=time.monotonic, log=lambda msg: None):
++  def __init__(self, params, make_cameras, root: str = SENTRY_DIR, clock=time.monotonic, log=lambda msg: None, sleep=time.sleep):
 +    self.params = params
 +    self.make_cameras = make_cameras
 +    self.root = root
 +    self.clock = clock
 +    self.log = log
++    self.sleep = sleep
 +    self.started_prev = False
 +    self.off_t: float | None = None      # monotonic time of the ignition-off edge, while a window is wanted
 +    self.off_wall = 0.
@@ -357,6 +402,10 @@ new file mode 100755
 +      rgb, motion = res
 +      red = red_fraction(rgb) if cam.name == "road" else 0.
 +      self.session.record(since_off, cam, rgb, motion, red, faces, now)
++      # something changed in front of the car: a short fast series, to see whether a lamp is flashing
++      if cam.name == "road" and motion >= MOTION_FRAC and now - cam.last_burst >= BURST_GAP_S:
++        cam.last_burst = now
++        self.session.record_burst(since_off, cam, cam.burst(self.sleep))
 +
 +  def _update_parked(self, parked: bool, faces, now: float):
 +    """Ignition on: watch while the gear is in P. The cameras are running anyway, so no window is opened."""
