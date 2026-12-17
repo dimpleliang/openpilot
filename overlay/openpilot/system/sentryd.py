@@ -355,6 +355,12 @@ def main():
             Camera("cabin", VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_CABIN, True))]
 
   sentry = Sentry(Params(), make_cameras, log=cloudlog.warning)
+  try:
+    # ars510: an independent thread that collects pictures of neighbouring-lane cars while driving (off by default)
+    from openpilot.system.ars510_lampcap import start as start_lamp_capture
+    start_lamp_capture(Params(), cloudlog)
+  except Exception:
+    cloudlog.exception("ARS510 lamp capture not started")
   def enum_is(value, *names) -> bool:
     # capnp enum values compare equal to their name; str() is a fallback for other bindings
     return any(value == n for n in names) or str(value) in names
