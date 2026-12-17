@@ -148,6 +148,11 @@ if ! grep -v '  openpilot/system/manager/process_config\.py$' "$root/observer.sh
   if echo '0482b66e78472e897f82de7ea062e87f35a5cfcd371cff41bb34acf5b93c9483  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
     git apply --check "$root/observer-mark-upgrade.patch"
     git apply "$root/observer-mark-upgrade.patch"
+  fi
+  # The sizes of the usual radar markers move to the overlay as well (ars510_cutin_ui.py).
+  if echo 'eaaa9e7441cfe581ab3eb700c51fbf13007d61a19ac422829431e3dd38fe2a2b  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
+    git apply --check "$root/observer-size-upgrade.patch"
+    git apply "$root/observer-size-upgrade.patch"
   else
     git apply --check "$root/observer.patch"
     git apply "$root/observer.patch"

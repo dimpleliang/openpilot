@@ -1,0 +1,27 @@
+diff --git a/openpilot/selfdrive/ui/onroad/model_renderer.py b/openpilot/selfdrive/ui/onroad/model_renderer.py
+--- a/openpilot/selfdrive/ui/onroad/model_renderer.py
++++ b/openpilot/selfdrive/ui/onroad/model_renderer.py
+@@ -5,7 +5,7 @@
+ import raylib_nb as rl
+ from dataclasses import dataclass, field
+ from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
+-from openpilot.selfdrive.ui.onroad.ars510_cutin_ui import draw_cutin_marks
++from openpilot.selfdrive.ui.onroad.ars510_cutin_ui import draw_cutin_marks, marker_size
+ from openpilot.selfdrive.ui.ui_state import ui_state
+ from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
+ from openpilot.system.ui.widgets import Widget
+@@ -135,11 +135,12 @@
+         cy = bottom - 36
+         if not (rect.x + 38 < x < rect.x + rect.width - 38 and rect.y + 80 < cy < rect.y + rect.height - 190):
+           continue
+-        v = [rl.Vector2(x + dx, cy + dy) for dx, dy in ((0,-18),(18,0),(0,18),(-18,0),(0,-18))]
++        r, line_width, edge_width = marker_size(own_lane)  # ars510: sizes live in ars510_cutin_ui.py
++        v = [rl.Vector2(x + dx, cy + dy) for dx, dy in ((0,-r),(r,0),(0,r),(-r,0),(0,-r))]
+         # red in the own lane, cyan in the other lanes; a dark outline keeps both readable on bright road
+         line = rl.Color(255, 48, 48, 255) if own_lane else rl.Color(72, 224, 245, 255)
+         edge = rl.Color(40, 6, 6, 200) if own_lane else rl.Color(5, 26, 33, 200)
+-        for width, color in ((9, edge), (5, line)):
++        for width, color in ((edge_width, edge), (line_width, line)):
+           for start, end in zip(v, v[1:]):
+             rl.draw_line_ex(start, end, width, color)
+       # ars510: cars the cut-in prediction marks; size, colour and placement live in ars510_cutin_ui.py
