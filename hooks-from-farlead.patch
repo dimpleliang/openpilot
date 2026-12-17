@@ -1,0 +1,126 @@
+diff --git a/openpilot/common/params_keys.h b/openpilot/common/params_keys.h
+--- a/openpilot/common/params_keys.h
++++ b/openpilot/common/params_keys.h
+@@ -64,6 +64,8 @@
+     {"VehicleDetection", {PERSISTENT, STRING}},
+     {"TaiwanDefaultsApplied", {PERSISTENT, BOOL}},
+     {"ArsFarLead", {PERSISTENT, BOOL}},
++    {"ArsSentry", {PERSISTENT, BOOL}},
++    {"ArsSentryUntil", {CLEAR_ON_MANAGER_START, FLOAT}},
+     {"IsMetric", {PERSISTENT, BOOL}},
+     {"IsOffroad", {CLEAR_ON_MANAGER_START, BOOL}},
+     {"IsRhdDetected", {PERSISTENT, BOOL}},
+diff --git a/openpilot/selfdrive/ui/layouts/settings/developer.py b/openpilot/selfdrive/ui/layouts/settings/developer.py
+--- a/openpilot/selfdrive/ui/layouts/settings/developer.py
++++ b/openpilot/selfdrive/ui/layouts/settings/developer.py
+@@ -1,5 +1,6 @@
+ import time
+ from openpilot.common.params import Params
++from openpilot.selfdrive.ui.layouts.settings.ars510_settings import build_toggles
+ from openpilot.selfdrive.ui.layouts.settings.vehicle_picker import VehiclePicker
+ from openpilot.selfdrive.ui.widgets.ssh_key import ssh_key_item
+ from openpilot.selfdrive.ui.ui_state import ui_state
+@@ -92,20 +93,13 @@
+     )
+     self._on_enable_ui_debug(self._params.get_bool("ShowDebugInfo"))
+ 
+-    # ars510: early response to a far, slower lead (selfdrive/controls/lib/ars510_far_rules.py).
+-    # plannerd reads the param once a second, so the switch also works while driving. Off by default.
+-    self._far_lead_toggle = toggle_item(
+-      lambda: "遠方慢車提前減速",
+-      description=lambda: ("遠方有慢車或停下的車輛時，提前放開油門並提前煞車。僅會加大減速，不會減輕煞車。" +
+-                           "須開啟 openpilot 縱向控制才有作用。"),
+-      initial_state=self._params.get_bool("ArsFarLead"),
+-      callback=self._on_far_lead,
+-    )
++    # ars510: this branch's own switches live in ars510_settings.py
++    self._ars510_toggles = build_toggles(self._params)
+ 
+     self._picker = VehiclePicker(self._params)
+     self._scroller = Scroller([
+       *self._picker.items,
+-      self._far_lead_toggle,
++      *[item for _, item in self._ars510_toggles],
+       self._adb_toggle,
+       self._ssh_toggle,
+       self._ssh_keys,
+@@ -165,7 +159,7 @@
+       ("LateralManeuverMode", self._lat_maneuver_toggle),
+       ("AlphaLongitudinalEnabled", self._alpha_long_toggle),
+       ("ShowDebugInfo", self._ui_debug_toggle),
+-      ("ArsFarLead", self._far_lead_toggle),
++      *self._ars510_toggles,
+     ):
+       item.action_item.set_state(self._params.get_bool(key))
+ 
+@@ -174,9 +168,6 @@
+     gui_app.set_show_touches(state)
+     gui_app.set_show_fps(state)
+ 
+-  def _on_far_lead(self, state: bool):
+-    self._params.put_bool("ArsFarLead", state, block=True)
+-
+   def _on_enable_adb(self, state: bool):
+     self._params.put_bool("AdbEnabled", state, block=True)
+ 
+diff --git a/openpilot/system/hardware/hardwared.py b/openpilot/system/hardware/hardwared.py
+--- a/openpilot/system/hardware/hardwared.py
++++ b/openpilot/system/hardware/hardwared.py
+@@ -30,6 +30,7 @@
+ from openpilot.system.hardware.chestnut.status import ChestnutStatus
+ from openpilot.common.version import terms_version, training_version
+ from openpilot.system.athena.registration import UNREGISTERED_DONGLE_ID
++from openpilot.system.sentryd import sentry_active
+ 
+ ThermalStatus = log.DeviceState.ThermalStatus
+ NetworkType = log.DeviceState.NetworkType
+@@ -403,6 +404,9 @@
+         pass
+ 
+     should_pwrsave = not onroad_conditions["ignition"] and msg.deviceState.screenBrightnessPercent < 1e-3
++    # ars510: no power save while the parking sentry keeps the cameras on (system/sentryd.py). Power save takes the big
++    # cores offline, and camerad / dmonitoringmodeld are pinned to them: the same state as the driver camera preview.
++    should_pwrsave = should_pwrsave and not sentry_active(params)
+     if should_pwrsave != pwrsave or (count == 0):
+       HARDWARE.set_power_save(should_pwrsave)
+     pwrsave = should_pwrsave
+diff --git a/openpilot/system/manager/process_config.py b/openpilot/system/manager/process_config.py
+--- a/openpilot/system/manager/process_config.py
++++ b/openpilot/system/manager/process_config.py
+@@ -64,6 +64,11 @@
+ def livestream(started: bool, params: Params, CP: car.CarParams) -> bool:
+   return params.get_bool("IsLiveStreaming")
+ 
++def sentry(started: bool, params: Params, CP: car.CarParams) -> bool:
++  # ars510: parking sentry (system/sentryd.py) keeps the cameras on for a while after ignition off
++  from openpilot.system.sentryd import sentry_active
++  return (not started) and sentry_active(params)
++
+ def or_(*fns):
+   return lambda *args: operator.or_(*(fn(*args) for fn in fns))
+ 
+@@ -78,7 +83,7 @@
+   NativeProcess("stream_encoderd", "openpilot/system/loggerd", ["./encoderd", "--stream"], or_(livestream, notcar)),
+   PythonProcess("logmessaged", "openpilot.system.logmessaged", always_run),
+ 
+-  NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], or_(driverview, livestream), enabled=not WEBCAM),
++  NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], or_(or_(driverview, livestream), sentry), enabled=not WEBCAM),
+   PythonProcess("webcamerad", "openpilot.system.camerad.webcam.camerad", driverview, enabled=WEBCAM),
+   PythonProcess("proclogd", "openpilot.system.proclogd", only_onroad, enabled=platform.system() != "Darwin"),
+   PythonProcess("journald", "openpilot.system.journald", only_onroad, platform.system() != "Darwin"),
+@@ -88,13 +93,14 @@
+   PythonProcess("modeld", "openpilot.selfdrive.modeld.modeld", only_onroad),
+   PythonProcess("navd", "openpilot.selfdrive.navigation.navd", navigation),
+   PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
+-  PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
++  PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", or_(driverview, sentry), enabled=(WEBCAM or not PC)),
+ 
+   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
+   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run),
+   PythonProcess("soundd", "openpilot.selfdrive.ui.soundd", driverview),
+   PythonProcess("hwyalertd", "openpilot.selfdrive.hwyalert.hwyalertd", only_onroad),
+   PythonProcess("ars_observer", "openpilot.selfdrive.car.ars_observer", only_onroad),
++  PythonProcess("sentryd", "openpilot.system.sentryd", always_run, enabled=not PC),
+   PythonProcess("locationd", "openpilot.selfdrive.locationd.locationd", only_onroad),
+   NativeProcess("_pandad", "openpilot/selfdrive/pandad", ["./pandad"], always_run, enabled=False),
+   PythonProcess("calibrationd", "openpilot.selfdrive.locationd.calibrationd", only_onroad),

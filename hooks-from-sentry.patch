@@ -1,0 +1,67 @@
+diff --git a/openpilot/selfdrive/ui/layouts/settings/developer.py b/openpilot/selfdrive/ui/layouts/settings/developer.py
+--- a/openpilot/selfdrive/ui/layouts/settings/developer.py
++++ b/openpilot/selfdrive/ui/layouts/settings/developer.py
+@@ -1,5 +1,6 @@
+ import time
+ from openpilot.common.params import Params
++from openpilot.selfdrive.ui.layouts.settings.ars510_settings import build_toggles
+ from openpilot.selfdrive.ui.layouts.settings.vehicle_picker import VehiclePicker
+ from openpilot.selfdrive.ui.widgets.ssh_key import ssh_key_item
+ from openpilot.selfdrive.ui.ui_state import ui_state
+@@ -92,30 +93,13 @@
+     )
+     self._on_enable_ui_debug(self._params.get_bool("ShowDebugInfo"))
+ 
+-    # ars510: early response to a far, slower lead (selfdrive/controls/lib/ars510_far_rules.py).
+-    # plannerd reads the param once a second, so the switch also works while driving. Off by default.
+-    self._far_lead_toggle = toggle_item(
+-      lambda: "遠方慢車提前減速",
+-      description=lambda: ("遠方有慢車或停下的車輛時，提前放開油門並提前煞車。僅會加大減速，不會減輕煞車。" +
+-                           "須開啟 openpilot 縱向控制才有作用。"),
+-      initial_state=self._params.get_bool("ArsFarLead"),
+-      callback=self._on_far_lead,
+-    )
+-
+-    # ars510: parking sentry, stage 1 (system/sentryd.py): cameras stay on for 30 minutes after ignition off. Off by default.
+-    self._sentry_toggle = toggle_item(
+-      lambda: "停車監視",
+-      description=lambda: ("熄火後 30 分鐘內，前方與車內鏡頭持續開啟，畫面有變化時存下影像。" +
+-                           "電壓過低或溫度過高會提前停下。"),
+-      initial_state=self._params.get_bool("ArsSentry"),
+-      callback=self._on_sentry,
+-    )
++    # ars510: this branch's own switches live in ars510_settings.py
++    self._ars510_toggles = build_toggles(self._params)
+ 
+     self._picker = VehiclePicker(self._params)
+     self._scroller = Scroller([
+       *self._picker.items,
+-      self._far_lead_toggle,
+-      self._sentry_toggle,
++      *[item for _, item in self._ars510_toggles],
+       self._adb_toggle,
+       self._ssh_toggle,
+       self._ssh_keys,
+@@ -175,8 +159,7 @@
+       ("LateralManeuverMode", self._lat_maneuver_toggle),
+       ("AlphaLongitudinalEnabled", self._alpha_long_toggle),
+       ("ShowDebugInfo", self._ui_debug_toggle),
+-      ("ArsFarLead", self._far_lead_toggle),
+-      ("ArsSentry", self._sentry_toggle),
++      *self._ars510_toggles,
+     ):
+       item.action_item.set_state(self._params.get_bool(key))
+ 
+@@ -185,12 +168,6 @@
+     gui_app.set_show_touches(state)
+     gui_app.set_show_fps(state)
+ 
+-  def _on_far_lead(self, state: bool):
+-    self._params.put_bool("ArsFarLead", state, block=True)
+-
+-  def _on_sentry(self, state: bool):
+-    self._params.put_bool("ArsSentry", state, block=True)
+-
+   def _on_enable_adb(self, state: bool):
+     self._params.put_bool("AdbEnabled", state, block=True)
+ 

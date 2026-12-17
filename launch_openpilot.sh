@@ -81,7 +81,7 @@ sha256sum -c "$root/edges.sha256" --quiet
 # The translation file is extended later by alerts-zh.patch and verified there.
 grep -vE '  openpilot/selfdrive/ui/(onroad/augmented_road_view\.py|translations/app_zh-CHT\.po)$' "$root/zh-tw.sha256" | sha256sum -c - --quiet
 grep -vE '  openpilot/system/manager/process_config\.py$|  openpilot/common/params_keys\.h$|  openpilot/(system/ui/lib/application|selfdrive/ui/onroad/augmented_road_view)\.py$' "$root/taiwan.sha256" | sha256sum -c - --quiet
-# params_keys.h and developer.py are extended later by far-lead.patch and sentry.patch and verified there.
+# params_keys.h and developer.py are extended later by hooks.patch and verified there.
 if ! grep -vE '  openpilot/(common/params_keys\.h|selfdrive/ui/layouts/settings/developer\.py)$' "$root/vehicle.sha256" | sha256sum -c - --quiet >/dev/null 2>&1; then
   # Update an existing pinned runtime without reapplying the original picker.
   if sha256sum -c --quiet - >/dev/null 2>&1 <<'PREVIOUS_VEHICLE'
@@ -117,7 +117,7 @@ SUFFIX_VEHICLE
   fi
 fi
 grep -vE '  openpilot/(common/params_keys\.h|selfdrive/ui/layouts/settings/developer\.py)$' "$root/vehicle.sha256" | sha256sum -c - --quiet
-# process_config.py is extended later by sentry.patch and verified there.
+# process_config.py is extended later by hooks.patch and verified there.
 if ! grep -v '  openpilot/system/manager/process_config\.py$' "$root/observer.sha256" | sha256sum -c - --quiet >/dev/null 2>&1; then
   # An installed observer with the cyan markers only needs the marker colour and size updated.
   if echo '4116c397b61faefef98c3a2cdd4c0a0f25e854b9fc3fd386f98dd75c39a89273  openpilot/selfdrive/ui/onroad/model_renderer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
@@ -160,25 +160,30 @@ if ! sha256sum -c "$root/alerts-zh.sha256" --quiet >/dev/null 2>&1; then
   cp "$root/twassets/NotoSansCJKtc-Regular.otf" openpilot/selfdrive/assets/fonts/
 fi
 sha256sum -c "$root/alerts-zh.sha256" --quiet
-# Optional early response to a far, slower lead (param ArsFarLead in Developer settings, off by default).
-# params_keys.h and developer.py are extended again by sentry.patch and verified there.
-if ! grep -vE '  openpilot/(common/params_keys\.h|selfdrive/ui/layouts/settings/developer\.py)$' "$root/far-lead.sha256" | sha256sum -c - --quiet >/dev/null 2>&1; then
-  git apply --check "$root/far-lead.patch"
-  git apply "$root/far-lead.patch"
-fi
-grep -vE '  openpilot/(common/params_keys\.h|selfdrive/ui/layouts/settings/developer\.py)$' "$root/far-lead.sha256" | sha256sum -c - --quiet
-# Parking sentry, stage 1: cameras stay on for 30 minutes after ignition off (param ArsSentry, off by default).
-if ! sha256sum -c "$root/sentry.sha256" --quiet >/dev/null 2>&1; then
-  # An installed sentry without bursts only needs sentryd.py updated.
-  if echo '1c315d7bfef5970ad5e80cd37126201509c59846328dc67f074ff1b693df90c0  openpilot/system/sentryd.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
-    git apply --check "$root/sentry-burst-upgrade.patch"
-    git apply "$root/sentry-burst-upgrade.patch"
+# Hooks: the few lines this branch adds to stock files so that its own modules (overlay/) get called.
+# Upgrading the pinned openpilot version means redoing hooks.patch; the overlay files carry over unchanged.
+if ! sha256sum -c "$root/hooks.sha256" --quiet >/dev/null 2>&1; then
+  # Versions installed before the overlay existed already hold most of these lines: move them over.
+  if echo '484241ae5c30e7a808f0a20d911ebe57e28226cea68684ae4d2cd4ea32f8be10  openpilot/selfdrive/ui/layouts/settings/developer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
+    git apply --check "$root/hooks-from-sentry.patch"
+    git apply "$root/hooks-from-sentry.patch"
+  elif echo '939cfb63cc0f868916606533d9deeb2810852a92b10cbe6cda8ad97628fb466c  openpilot/selfdrive/ui/layouts/settings/developer.py' | sha256sum -c - --quiet >/dev/null 2>&1; then
+    git apply --check "$root/hooks-from-farlead.patch"
+    git apply "$root/hooks-from-farlead.patch"
   else
-    git apply --check "$root/sentry.patch"
-    git apply "$root/sentry.patch"
+    git apply --check "$root/hooks.patch"
+    git apply "$root/hooks.patch"
   fi
 fi
-sha256sum -c "$root/sentry.sha256" --quiet
+sha256sum -c "$root/hooks.sha256" --quiet
+# Overlay: this branch's own files, copied as they are. No patch, so changing one of them needs no migration step.
+while read -r _ f; do
+  if ! cmp -s "$root/overlay/$f" "$f"; then
+    mkdir -p "$(dirname "$f")"
+    cp "$root/overlay/$f" "$f"
+  fi
+done < "$root/overlay.sha256"
+sha256sum -c "$root/overlay.sha256" --quiet
 touch .git/ars510-ready
 if [[ "${1:-}" == --prepare-only ]]; then exit 0; fi
 if [[ -f .overlay_init ]]; then mv .overlay_init .git/legacy-overlay-init; fi

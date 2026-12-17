@@ -43,3 +43,13 @@ openpilot 內附的繁體中文字型只含原廠介面用到的 449 個字，�
 前鏡頭畫面有變化時另外連拍 15 張（間隔 0.2 秒、灰階、1/2 大小，同一鏡頭至少間隔 20 秒，最多佔每次上限的六成），用來之後依閃爍節奏判斷警示燈，不依賴燈的顏色。
 
 這一階段只記錄，不辨識也不通知，用途是取得實際畫面來調整第二階段（前方紅色車輛、有人靠近車窗）。尚未實車驗證：熄火狀態下鏡頭的啟動與 30 分鐘後的關閉需要在車上確認。
+
+## 結構：自有檔案與掛接（升級官方版本時先看這裡）
+這個分支新增的功能分成兩部分交付：
+
+- `overlay/`：我們自己的檔案，路徑與安裝後相同，開機時原樣複製過去並以 `overlay.sha256` 驗證。修改這些檔案不需要補丁，也不需要為已安裝的版本寫升級步驟。目前有 `selfdrive/controls/lib/ars510_far_rules.py`、`system/sentryd.py`、`selfdrive/ui/layouts/settings/ars510_settings.py`。
+- `hooks.patch`：在官方檔案裡加的少數幾行，作用只是呼叫上面的檔案，以 `hooks.sha256` 驗證。涉及五個檔案：`common/params_keys.h`（參數鍵）、`selfdrive/controls/lib/longitudinal_planner.py`（呼叫遠距規則）、`selfdrive/ui/layouts/settings/developer.py`（列出開關）、`system/hardware/hardwared.py`（停車監視期間不進省電）、`system/manager/process_config.py`（註冊 sentryd 與鏡頭條件）。
+
+新增一個開關：在 `overlay/.../ars510_settings.py` 的 `TOGGLES` 加一行，並在 `hooks.patch` 的 `params_keys.h` 加一個鍵。
+
+升級到新的官方版本時，`overlay/` 可以原樣沿用，需要重做的是 `hooks.patch` 與其餘仍以補丁交付的部分（ARS510、台灣在地化、選車、雷達標記、警示中文化、更新器），並重新產生各 `.sha256`。`hooks-from-farlead.patch` 與 `hooks-from-sentry.patch` 只用來把 16108d9、f3f1e5d、a19924a 這三個已安裝版本轉到新結構，之後的版本可以移除。
