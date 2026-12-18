@@ -11,6 +11,8 @@ checked against 136 car and 32 scooter cases looked at by eye: motorway 31 of 32
 town 17 of 19 and 0 of 7, scooters 8 of 11 and 0 of 16, no event on the wrong side. Not yet checked on other drives.
 Revision 7 (cars): a first flash is now reported for 73 % of the confirmed signals instead of 34 %, about 0.15 s after the
 lamp's rise; 154 confirmed episodes instead of 137 on the same recordings, the same two false ones, none on the wrong side.
+Scooters since then: the lamp may sit up to 20 px from where it was at the last flash and be on for up to 65 % of the
+period (was 15 px and 62.5 %): 10 of 11 instead of 8, still 0 of 16.
 The 'large' geometry (lamps higher and wider) found one missed bus but added false events: callers use 'car' for now.
 """
 import numpy as np
@@ -391,8 +393,8 @@ class ScooterDetector:
             a,b,d,X,Y,c,r,clip = prev
             dt = off-b if clip else on-a
             if (d==side and .48<=dt<=1.05 and .35*dt<=on-b<=.62
-                and .27*dt<=dur<=.625*dt and b-a<=.625*dt
-                and abs(dx-X)<=4 and abs(dy-Y)<=5 and abs(x-c)<=15 and abs(y-r)<=20):
+                and .27*dt<=dur<=.65*dt and b-a<=.65*dt
+                and abs(dx-X)<=4 and abs(dy-Y)<=5 and abs(x-c)<=20 and abs(y-r)<=20):
                 return side,'confirmed'
             if on-b<=1.05: return
         if not partial and abs(dx)>=10 and .23<=dur<=.41 and area>=20: return side,'first'

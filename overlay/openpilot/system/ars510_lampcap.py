@@ -66,7 +66,7 @@ FPS_LIMIT = 21
 # treated as a car, and the car detector itself stays silent on things that do not show a car's rear.
 TURN_FILE = "/dev/shm/ars510_turn.json"
 CLASS_FILE = "/dev/shm/ars510_classes.json"   # [time, [[d, y, class, width, speed over ground], ...]]
-TURN_RANGE = (6., 80.)             # cars
+TURN_RANGE = (6., 95.)             # cars; on the recordings 6 of the 8 known signals beyond 60 m are found with 95 m, 3 with 80 m
 SCOOTER_RANGE = (5., 40.)
 TURN_BUDGET_MS = 12.               # mean time per camera picture the detection may take; above it fewer vehicles are watched
 TURN_CARS = 4
