@@ -28,18 +28,19 @@ from collections import deque
 
 import numpy as np
 
-VERSION = 2   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
+VERSION = 3   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
               #    controls picked at random, association by lowest cost with predicted distance
+              # 3: no speed limit, a control every 60 s, 16 GB
 LAMP_DIR = os.environ.get("LAMP_DIR", "/data/media/0/lampcap")
 OBJECTS = "/dev/shm/ars510_objects.json"      # written by selfdrive/car/ars_observer.py: [time, [[d, y], ...]]
-TOTAL_LIMIT_MB = 8000        # about 800 full episodes
+TOTAL_LIMIT_MB = 16000       # about 1,600 full episodes
 MIN_FREE_MB = 3000
 CROP_W, CROP_H = 384, 192
 NEAR_M = 19.                 # nearer than this a car fills most of the crop: store twice the area at half resolution
 FAR_M = 22.                  # ... and back to full resolution only beyond this, so the scale does not flip to and fro
 RADAR_TO_CAMERA = 1.52
 CAR_HEIGHT_M = 0.9           # crop centre above the road
-MIN_V = 50. / 3.6
+MIN_V = 0.                   # no speed limit (version 3): town traffic and scooters are wanted as well
 ZONE = (1.2, 3.4)            # distance from my path of a neighbouring-lane car [m]
 D_RANGE = (8., 60.)          # where an event counts
 BUFFER_D = (5., 95.)         # where pictures are kept: a car that closes in was further away seconds before
@@ -48,7 +49,7 @@ POST_S = 0.5                 # pictures after the event
 CROSS_IN = 1.3               # the car is on my path
 CROSS_FROM = 1.7             # ... and was at least this far out within KEEP_S
 MIN_BEFORE_S = 1.0           # an episode needs at least this much before the event
-CONTROL_PERIOD_S = 150.
+CONTROL_PERIOD_S = 60.
 COOLDOWN_S = 10.
 BLINKER_HOLD_S = 3.0         # my own lane changes are not cut-ins
 MAX_CARS = 4
