@@ -69,7 +69,8 @@ TURN_RANGE = (6., 80.)             # cars
 SCOOTER_RANGE = (5., 40.)
 TURN_BUDGET_MS = 12.               # mean time per camera picture the detection may take; above it fewer vehicles are watched
 TURN_CARS = 4
-TURN_HOLD_S = 1.5                  # the arrow stays this long after the last detection
+TURN_HOLD_S = 1.5                  # the arrow stays this long after the last confirmed flash
+FIRST_HOLD_S = 1.0                 # ... and this long after a first flash that is not confirmed yet
 
 
 def rotation(rpy):
@@ -134,7 +135,7 @@ class Car:
     self.pending = None                 # (kind, event time)
     self.det = None                     # (route, detector) of ars510_turn.py
     self.kind = None                    # last route; a scooter stays one when the radar later calls it something else
-    self.turn = None                    # (side, time of the last detection)
+    self.turn = None                    # (side, time of the last detection, how long the arrow stays)
 
 
 class Collector:
@@ -310,8 +311,10 @@ class Collector:
         p = patch.scooter_patch(y_plane, uv_plane, uv[0], uv[1], d_cam)
         if p is not None:
           event = c.det[1].step(t, p)
-      if event and event[1] == "confirmed":
-        c.turn = ("L" if event[0] == 0 else "R", t)
+      if event and event[1] in ("first", "confirmed"):
+        # "first": one strong flash on one side. On the recordings 47 of 66 were confirmed 0.7 s later, and of the 12 others
+        # looked at by eye at least 10 were real signals, none on the wrong side: shown at once, for a shorter time.
+        c.turn = ("L" if event[0] == 0 else "R", t, TURN_HOLD_S if event[1] == "confirmed" else FIRST_HOLD_S)
     self.look_ms += 0.05 * ((self.timer() - start) * 1e3 - self.look_ms)
     if self.look_ms > TURN_BUDGET_MS and self.turn_cars > 1:
       self.turn_cars -= 1               # too slow on this device: watch fewer vehicles (the nearest ones)
@@ -320,8 +323,8 @@ class Collector:
       raise RuntimeError(f"turn-signal detection takes {self.look_ms:.0f} ms a picture")
 
   def turn_marks(self, t: float) -> list:
-    """[[d, y, "L" | "R"], ...] for the screen: cars whose signal was detected within TURN_HOLD_S."""
-    return [[round(c.d, 1), round(c.y, 2), c.turn[0]] for c in self.cars if c.turn and t - c.turn[1] < TURN_HOLD_S and t - c.t < 0.3]
+    """[[d, y, "L" | "R"], ...] for the screen: vehicles whose signal was detected within the last TURN_HOLD_S (FIRST_HOLD_S after a first flash)."""
+    return [[round(c.d, 1), round(c.y, 2), c.turn[0]] for c in self.cars if c.turn and t - c.turn[1] < c.turn[2] and t - c.t < 0.3]
 
   def episode(self, kind: str, te: float, frames: list) -> dict:
     meta = np.array([[f[0] - te, f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]] for f in frames], np.float32)
