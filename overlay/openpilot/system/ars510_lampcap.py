@@ -11,28 +11,32 @@ always running; a process of its own would need a change to the stock process li
 One file per episode: LAMP_DIR/<date>/<time>_<kind>.npz
   y     (n, 192, 384) uint8   brightness of the crop
   uv    (n, 96, 192, 2) uint8 colour of the crop (NV12 U and V)
-  meta  (n, 8) float32        time to the event [s], distance [m], lateral position [m, left positive], distance from my
-                              path [m], crop left, crop top [camera pixels], step (1 = full resolution, 2 = every second
-                              pixel, used for cars nearer than NEAR_M), my speed [m/s]
+  meta  (n, 10) float32       time to the event [s], distance [m], lateral position [m, left positive], distance from my
+                              path [m], crop left, crop top [camera pixels], step (1 = full resolution, 2 = each stored
+                              pixel is the mean of 2x2 camera pixels, used for near cars), my speed [m/s], signed
+                              distance from my path [m, positive = the car is left of my path], camera frame number
   info  json                  kind, camera, calibration, version
 The oldest files are deleted to stay under TOTAL_LIMIT_MB.
 """
 import json
 import math
 import os
+import random
 import threading
 import time
 from collections import deque
 
 import numpy as np
 
-VERSION = 1
+VERSION = 2   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
+              #    controls picked at random, association by lowest cost with predicted distance
 LAMP_DIR = os.environ.get("LAMP_DIR", "/data/media/0/lampcap")
 OBJECTS = "/dev/shm/ars510_objects.json"      # written by selfdrive/car/ars_observer.py: [time, [[d, y], ...]]
-TOTAL_LIMIT_MB = 3000
+TOTAL_LIMIT_MB = 8000        # about 800 full episodes
 MIN_FREE_MB = 3000
 CROP_W, CROP_H = 384, 192
-NEAR_M = 20.                 # nearer than this a car fills most of the crop: take every second pixel of twice the area
+NEAR_M = 19.                 # nearer than this a car fills most of the crop: store twice the area at half resolution
+FAR_M = 22.                  # ... and back to full resolution only beyond this, so the scale does not flip to and fro
 RADAR_TO_CAMERA = 1.52
 CAR_HEIGHT_M = 0.9           # crop centre above the road
 MIN_V = 50. / 3.6
@@ -81,8 +85,9 @@ class Projector:
 
 
 def crop(y_plane: np.ndarray, uv_plane: np.ndarray, u: float, v: float, step: int):
-  """CROP_W x CROP_H picture centred on (u, v), every step-th pixel. Returns (y, uv, left, top) or None when the centre
-  is outside the picture. y_plane: (H, W); uv_plane: (H/2, W) NV12 interleaved."""
+  """CROP_W x CROP_H picture centred on (u, v). step 2: twice the area, each stored pixel the mean of 2x2 camera pixels
+  (plain skipping would alias fine detail into flicker). Returns (y, uv, left, top) or None when the centre is outside
+  the picture. y_plane: (H, W); uv_plane: (H/2, W) NV12 interleaved."""
   h, w = y_plane.shape
   if not (0 <= u < w and 0 <= v < h):
     return None
@@ -91,8 +96,14 @@ def crop(y_plane: np.ndarray, uv_plane: np.ndarray, u: float, v: float, step: in
     return None
   left = int(min(max(u - sw / 2, 0), w - sw)) & ~3
   top = int(min(max(v - sh / 2, 0), h - sh)) & ~3
-  yc = y_plane[top:top + sh:step, left:left + sw:step].copy()
-  uvc = uv_plane[top // 2:top // 2 + sh // 2:step, left:left + sw].reshape(sh // 2 // step, sw // 2, 2)[:, ::step].copy()
+  if step == 1:
+    yc = y_plane[top:top + sh, left:left + sw].copy()
+    uvc = uv_plane[top // 2:top // 2 + sh // 2, left:left + sw].reshape(sh // 2, sw // 2, 2).copy()
+  else:
+    a = y_plane[top:top + sh, left:left + sw].astype(np.uint16)
+    yc = ((a[0::2, 0::2] + a[0::2, 1::2] + a[1::2, 0::2] + a[1::2, 1::2] + 2) >> 2).astype(np.uint8)
+    b = uv_plane[top // 2:top // 2 + sh // 2, left:left + sw].reshape(sh // 2, sw // 2, 2).astype(np.uint16)
+    uvc = ((b[0::2, 0::2] + b[0::2, 1::2] + b[1::2, 0::2] + b[1::2, 1::2] + 2) >> 2).astype(np.uint8)
   return yc, uvc, left, top
 
 
@@ -100,7 +111,9 @@ class Car:
   def __init__(self, uid: int, t: float, d: float, y: float):
     self.uid, self.t, self.d, self.y = uid, t, d, y
     self.born = t
-    self.frames: deque = deque()        # (t, d, y, off, left, top, step, v_ego, y picture, uv picture)
+    self.vd = 0.                        # rate of change of the distance [m/s], for the next association
+    self.step = 1                       # crop resolution in use (see NEAR_M / FAR_M)
+    self.frames: deque = deque()        # (t, d, y, off, left, top, step, v_ego, signed off, frame number, y picture, uv picture)
     self.zone_t = -1e9                  # last time it was a neighbouring-lane car
     self.saved_t = -1e9
     self.pending = None                 # (kind, event time)
@@ -134,21 +147,38 @@ class Collector:
   def on_points(self, t: float, points):
     """points: [[d, y], ...] radar convention (y left positive), as the observer writes them for the screen."""
     self.points, self.t_points = [(float(p[0]), float(p[1])) for p in points], t
-    free = list(self.cars)
-    for d, y in sorted(self.points):
-      best = min(free, key=lambda c: abs(c.d - d) + 3. * abs(c.y - y), default=None)
-      if best is not None and abs(best.d - d) < GATE_D and abs(best.y - y) < GATE_Y:
-        free.remove(best)
-        best.t, best.d, best.y = t, d, y
-      else:
+    # the same car from one list to the next: all pairs inside the gates, cheapest first (not nearest object first),
+    # against where each car should be by now
+    pairs = []
+    for i, (d, y) in enumerate(self.points):
+      for c in self.cars:
+        dd = abs(c.d + c.vd * (t - c.t) - d)
+        if dd < GATE_D and abs(c.y - y) < GATE_Y:
+          pairs.append((dd + 3. * abs(c.y - y), i, c))
+    used_p, used_c = set(), set()
+    for _, i, c in sorted(pairs, key=lambda q: q[0]):
+      if i in used_p or id(c) in used_c:
+        continue
+      used_p.add(i); used_c.add(id(c))
+      d, y = self.points[i]
+      dt = t - c.t
+      if 0.02 < dt < 0.5:
+        c.vd += 0.3 * ((d - c.d) / dt - c.vd)
+      c.t, c.d, c.y = t, d, y
+    for i, (d, y) in enumerate(self.points):
+      if i not in used_p:
         self.cars.append(Car(self.next_uid, t, d, y))
         self.next_uid += 1
     self.cars = [c for c in self.cars if t - c.t < LOST_S or c.pending]
 
-  def off_path(self, d: float, y: float) -> float:
-    return abs(-y - float(np.interp(d, self.px, self.py)))   # the model's y is right positive
+  def signed_off(self, d: float, y: float) -> float:
+    """Where the car is relative to my planned path [m], positive = left of it (the model's y is right positive)."""
+    return y + float(np.interp(d, self.px, self.py))
 
-  def on_frame(self, t: float, y_plane: np.ndarray, uv_plane: np.ndarray) -> list:
+  def off_path(self, d: float, y: float) -> float:
+    return abs(self.signed_off(d, y))
+
+  def on_frame(self, t: float, y_plane: np.ndarray, uv_plane: np.ndarray, frame_id: int = 0) -> list:
     if self.last_control is None:
       self.last_control = t
     if self.px is None or t - self.t_model > 0.3 or t - self.t_points > 0.3:
@@ -158,17 +188,21 @@ class Collector:
     out = []
     live = [c for c in self.cars if t - c.t < 0.3]
     for c in live:
-      c.off = self.off_path(c.d, c.y)
+      c.soff = self.signed_off(c.d, c.y)
+      c.off = abs(c.soff)
       if ZONE[0] <= c.off < ZONE[1] and BUFFER_D[0] < c.d < BUFFER_D[1]:
         c.zone_t = t
     # pictures for the nearest cars that are, or just were, in a neighbouring lane
     followed = sorted((c for c in live if t - c.zone_t < KEEP_S or c.pending), key=lambda c: c.d)[:MAX_CARS]
     for c in followed:
-      step = 2 if c.d < NEAR_M else 1
+      if c.d < NEAR_M:
+        c.step = 2
+      elif c.d > FAR_M or not c.frames:
+        c.step = 1
       uv = self.projector(c.d + RADAR_TO_CAMERA, c.y, CAR_HEIGHT_M)
-      got = crop(y_plane, uv_plane, uv[0], uv[1], step) if uv else None
+      got = crop(y_plane, uv_plane, uv[0], uv[1], c.step) if uv else None
       if got is not None:
-        c.frames.append((t, c.d, c.y, c.off, got[2], got[3], step, self.v, got[0], got[1]))
+        c.frames.append((t, c.d, c.y, c.off, got[2], got[3], c.step, self.v, c.soff, frame_id % 16000000, got[0], got[1]))
       while c.frames and t - c.frames[0][0] > KEEP_S + POST_S:
         c.frames.popleft()
     for c in self.cars:
@@ -185,7 +219,7 @@ class Collector:
       steady = [c for c in followed if not c.pending and c.frames and t - c.frames[0][0] >= KEEP_S - 0.2
                 and all(ZONE[0] <= f[3] < ZONE[1] for f in c.frames) and t - c.saved_t >= COOLDOWN_S]
       if steady:
-        steady[0].pending = ("control", t)
+        random.choice(steady).pending = ("control", t)   # any of them, not always the nearest
         self.last_control = t
     for c in list(self.cars):
       if c.pending and (t - c.pending[1] >= POST_S or t - c.t > 0.3):
@@ -198,11 +232,11 @@ class Collector:
     return out
 
   def episode(self, kind: str, te: float, frames: list) -> dict:
-    meta = np.array([[f[0] - te, f[1], f[2], f[3], f[4], f[5], f[6], f[7]] for f in frames], np.float32)
+    meta = np.array([[f[0] - te, f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]] for f in frames], np.float32)
     p = self.projector
     info = dict(kind=kind, version=VERSION, focal=p.focal, centre=[p.cx, p.cy], rpy=p.rpy, cam_height=p.cam_height,
                 wall_time=time.time(), frames=len(frames))
-    return dict(kind=kind, y=np.stack([f[8] for f in frames]), uv=np.stack([f[9] for f in frames]), meta=meta, info=info)
+    return dict(kind=kind, y=np.stack([f[10] for f in frames]), uv=np.stack([f[11] for f in frames]), meta=meta, info=info)
 
 
 # --- files --------------------------------------------------------------------------------------------------
@@ -325,7 +359,7 @@ def run(params, log, make_client, make_submaster, get_option, camera_config, clo
     if got is not None and got[0] != collector.t_points:
       collector.on_points(got[0], got[1])
     y, uv = planes(buf)
-    for ep in collector.on_frame(t, y, uv):
+    for ep in collector.on_frame(t, y, uv, int(getattr(client, 'frame_id', 0) or 0)):
       path = write_episode(ep, root)
       saved += 1 if path else 0
       if path and saved in (1, 10, 100):
