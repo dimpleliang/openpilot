@@ -17,6 +17,14 @@ RADIUS = 46
 LINE, OUTLINE = 9, 15
 AMBER = (255, 176, 0, 255)
 DARK = (40, 26, 0, 230)
+# Turn-signal icon: an arrow beside the car's marker, on the side the signal points to, flashing like an indicator.
+# Written by the turn-signal detector (not built yet): TURN = [time, [[dRel, yRel, "L" or "R"], ...]]
+TURN = '/dev/shm/ars510_turn.json'
+ARROW_LEN, ARROW_HALF = 84, 40     # px: tip to tail, half height of the head
+ARROW_GAP = 58                     # px from the marker's centre to the arrow's near end (clear of the 46 px cut-in mark)
+ARROW_GREEN = (0, 235, 80, 255)
+ARROW_DARK = (0, 40, 12, 240)
+FLASH_HZ, FLASH_ON = 2.0, 0.65     # shown 65 % of each half second
 
 
 def cutin_points() -> list:
@@ -37,6 +45,10 @@ def marker_size(own_lane: bool) -> tuple:
 
 def draw_cutin_marks(renderer, rect, rl):
   """Called by ModelRenderer._draw_radar_objects, inside its own error handling, after the usual markers."""
+  try:
+    draw_turn_icons(renderer, rect, rl)
+  except Exception:
+    pass                       # an icon must never take the markers down
   marks = cutin_points()
   if not marks:
     return
@@ -55,3 +67,53 @@ def draw_cutin_marks(renderer, rect, rl):
     for width, color in ((OUTLINE, rl.Color(*DARK)), (LINE, rl.Color(*AMBER))):
       for start, end in zip(v, v[1:]):
         rl.draw_line_ex(start, end, width, color)
+
+
+def turn_points() -> list:
+  """[[dRel, yRel, "L" | "R"], ...]; empty when there is no detector output or it is stale."""
+  try:
+    with open(TURN) as f:
+      stamp, cars = json.load(f)
+    if not 0 <= time.monotonic() - stamp < MAX_AGE_S:
+      return []
+    return [[float(c[0]), float(c[1]), str(c[2])] for c in cars[:4] if str(c[2]) in ("L", "R")]
+  except (OSError, ValueError, TypeError, IndexError):
+    return []
+
+
+def arrow_shape(x: float, cy: float, side: str):
+  """Outline of the arrow, tip first, for a marker centred on (x, cy). "L": left of the marker, pointing left."""
+  s = -1. if side == "L" else 1.
+  near, tip = x + s * ARROW_GAP, x + s * (ARROW_GAP + ARROW_LEN)
+  neck = tip - s * ARROW_HALF * 1.1
+  h, t = ARROW_HALF, ARROW_HALF * 0.45
+  return [(tip, cy), (neck, cy - h), (neck, cy - t), (near, cy - t), (near, cy + t), (neck, cy + t), (neck, cy + h)]
+
+
+def draw_turn_icons(renderer, rect, rl, now=None):
+  cars = turn_points()
+  if not cars:
+    return
+  now = time.monotonic() if now is None else now
+  if (now * FLASH_HZ) % 1. >= FLASH_ON:
+    return
+  path = renderer._path.raw_points
+  for d, y, side in cars:
+    z = float(np.interp(d, path[:, 0], path[:, 2]))
+    pt = renderer._map_to_screen(d, -y, z + renderer._path_offset_z)
+    if pt is None:
+      continue
+    x, bottom = map(float, pt)
+    cy = bottom - 36
+    p = arrow_shape(x, cy, side)
+    xs = [q[0] for q in p]
+    if not (rect.x + 8 < min(xs) and max(xs) < rect.x + rect.width - 8 and rect.y + 80 < cy < rect.y + rect.height - 190):
+      continue
+    v = [rl.Vector2(a, b) for a, b in p]
+    green, dark = rl.Color(*ARROW_GREEN), rl.Color(*ARROW_DARK)
+    # filled: the head and the tail, each triangle given in both windings (raylib only draws one of them)
+    for tri in ((v[0], v[1], v[6]), (v[2], v[3], v[4]), (v[2], v[4], v[5])):
+      rl.draw_triangle(tri[0], tri[1], tri[2], green)
+      rl.draw_triangle(tri[0], tri[2], tri[1], green)
+    for start, end in zip(v, v[1:] + v[:1]):
+      rl.draw_line_ex(start, end, 5, dark)
