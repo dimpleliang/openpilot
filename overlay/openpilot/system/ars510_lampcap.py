@@ -64,6 +64,8 @@ FPS_LIMIT = 21
 # Which detector is chosen from the radar's own class of the object (CLASS_FILE, written by the cut-in prediction in
 # selfdrive/car/ars510_cutin.py, so only while the option cutin_mark is on); without class data every object is
 # treated as a car, and the car detector itself stays silent on things that do not show a car's rear.
+# Large vehicles use the detector's 'large' geometry: on the 311 recorded lorry and bus tracks it differs from the car
+# geometry on four, all buses with a real signal (looked at by eye), and adds nothing elsewhere.
 TURN_FILE = "/dev/shm/ars510_turn.json"
 CLASS_FILE = "/dev/shm/ars510_classes.json"   # [time, [[d, y, class, width, speed over ground], ...]]
 TURN_RANGE = (6., 95.)             # cars; on the recordings 6 of the 8 known signals beyond 60 m are found with 95 m, 3 with 80 m
@@ -276,7 +278,8 @@ class Collector:
     self.classes, self.t_classes = rows, t
 
   def route_of(self, c, turn) -> str | None:
-    """'car' or 'scooter' or None for this object, from the radar's class of the nearest listed object."""
+    """'car', 'large' (buses and lorries: lamps higher and wider) or 'scooter', or None for a pedestrian, from the radar's
+    class of the nearest listed object."""
     best = None
     if abs(c.t - self.t_classes) < 0.5:
       for d, y, cls, width, speed in self.classes:
@@ -286,8 +289,6 @@ class Collector:
     if best is None or best[1] == 0:
       return c.kind or "car"            # no class data (option cutin_mark off, or the object is not in the list)
     route = turn.route(best[1], best[2], best[3])
-    if route == "large":
-      route = "car"                     # the geometry for buses and lorries is not good enough yet
     if route is None and c.kind == "scooter":
       route = "scooter"                 # a rider who stopped: the radar tends to call it a pedestrian
     elif route is None and best[1] in (1., 5.) and best[2] > 1.:
@@ -311,13 +312,13 @@ class Collector:
         continue
       c.kind = route
       d_cam = c.d + RADAR_TO_CAMERA
-      uv = self.projector(d_cam, c.y, 0.9 if route == "car" else 0.8)
+      uv = self.projector(d_cam, c.y, 0.8 if route == "scooter" else 0.9)
       if uv is None:
         continue
       if c.det is None or c.det[0] != route:
-        c.det = (route, turn.CarDetector("car") if route == "car" else turn.ScooterDetector())
+        c.det = (route, turn.ScooterDetector() if route == "scooter" else turn.CarDetector(route))
       event = None
-      if route == "car":
+      if route != "scooter":
         p = patch.car_patch(y_plane, uv_plane, uv[0], uv[1], d_cam)
         if p is not None:
           event = c.det[1].step(t, p, patch.lamp_patch(y_plane, uv_plane, uv[0], uv[1], d_cam), c.d)
