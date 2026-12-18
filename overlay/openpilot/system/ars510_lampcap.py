@@ -28,10 +28,11 @@ from collections import deque
 
 import numpy as np
 
-VERSION = 4   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
+VERSION = 5   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
               #    controls picked at random, association by lowest cost with predicted distance
               # 3: no speed limit, a control every 60 s, 16 GB
               # 4: turn signals by ars510_turn.py (rhythm of the lamp, routed by the radar's class) instead of the picture classifier
+              # 5: every signal the detection shows is saved as a "turn" episode and as a line in turn_log.jsonl, for review
 LAMP_DIR = os.environ.get("LAMP_DIR", "/data/media/0/lampcap")
 OBJECTS = "/dev/shm/ars510_objects.json"      # written by selfdrive/car/ars_observer.py: [time, [[d, y], ...]]
 TOTAL_LIMIT_MB = 16000       # about 1,600 full episodes
@@ -69,6 +70,8 @@ TURN_RANGE = (6., 80.)             # cars
 SCOOTER_RANGE = (5., 40.)
 TURN_BUDGET_MS = 12.               # mean time per camera picture the detection may take; above it fewer vehicles are watched
 TURN_CARS = 4
+TURN_BEFORE_S, TURN_AFTER_S = 2.5, 2.0   # a "turn" episode: the pictures around the flash that first drew the arrow
+TURN_CLIP_GAP_S = 8.               # at most one such episode in this time, and one per vehicle in COOLDOWN_S
 TURN_HOLD_S = 1.5                  # the arrow stays this long after the last confirmed flash
 FIRST_HOLD_S = 1.0                 # ... and this long after a first flash that is not confirmed yet
 
@@ -135,6 +138,8 @@ class Car:
     self.pending = None                 # (kind, event time)
     self.det = None                     # (route, detector) of ars510_turn.py
     self.kind = None                    # last route; a scooter stays one when the radar later calls it something else
+    self.clip = None                    # (time, info) of a "turn" episode waiting for its pictures after the flash
+    self.clip_t = -1e9
     self.turn = None                    # (side, time of the last detection, how long the arrow stays)
 
 
@@ -157,6 +162,8 @@ class Collector:
     self.classes, self.t_classes = [], -1e9
     self.look_ms = 0.                   # mean time per camera picture spent on the detection
     self.turn_cars = TURN_CARS
+    self.turn_events = []               # (t, uid, d, y, side, kind, route) since the last call of the thread, for the log
+    self.last_clip = -1e9
     self.timer = time.perf_counter
 
   def on_car_state(self, t: float, v_ego: float, blinker: bool):
@@ -248,6 +255,13 @@ class Collector:
       if steady:
         random.choice(steady).pending = ("control", t)   # any of them, not always the nearest
         self.last_control = t
+    for c in self.cars:
+      if c.clip and (t - c.clip[0] >= TURN_AFTER_S or t - c.t > 0.3):      # the frames stay: a cut-in may follow
+        te, extra = c.clip
+        frames = [f for f in c.frames if te - TURN_BEFORE_S <= f[0] <= te + TURN_AFTER_S]
+        if len(frames) >= 20:
+          out.append(self.episode("turn", te, frames, extra))
+        c.clip = None
     for c in list(self.cars):
       if c.pending and (t - c.pending[1] >= POST_S or t - c.t > 0.3):
         kind, te = c.pending
@@ -315,6 +329,10 @@ class Collector:
         # "first": one strong flash on one side. On the recordings 47 of 66 were confirmed 0.7 s later, and of the 12 others
         # looked at by eye at least 10 were real signals, none on the wrong side: shown at once, for a shorter time.
         c.turn = ("L" if event[0] == 0 else "R", t, TURN_HOLD_S if event[1] == "confirmed" else FIRST_HOLD_S)
+        self.turn_events.append((round(t, 2), c.uid, round(c.d, 1), round(c.y, 2), c.turn[0], event[1], route))
+        if c.clip is None and c.frames and t - c.clip_t >= COOLDOWN_S and t - self.last_clip >= TURN_CLIP_GAP_S:
+          c.clip = (t, dict(side=c.turn[0], event=event[1], route=route, uid=c.uid))
+          c.clip_t = self.last_clip = t
     self.look_ms += 0.05 * ((self.timer() - start) * 1e3 - self.look_ms)
     if self.look_ms > TURN_BUDGET_MS and self.turn_cars > 1:
       self.turn_cars -= 1               # too slow on this device: watch fewer vehicles (the nearest ones)
@@ -326,11 +344,12 @@ class Collector:
     """[[d, y, "L" | "R"], ...] for the screen: vehicles whose signal was detected within the last TURN_HOLD_S (FIRST_HOLD_S after a first flash)."""
     return [[round(c.d, 1), round(c.y, 2), c.turn[0]] for c in self.cars if c.turn and t - c.turn[1] < c.turn[2] and t - c.t < 0.3]
 
-  def episode(self, kind: str, te: float, frames: list) -> dict:
+  def episode(self, kind: str, te: float, frames: list, extra: dict | None = None) -> dict:
     meta = np.array([[f[0] - te, f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]] for f in frames], np.float32)
     p = self.projector
     info = dict(kind=kind, version=VERSION, focal=p.focal, centre=[p.cx, p.cy], rpy=p.rpy, cam_height=p.cam_height,
                 wall_time=time.time(), frames=len(frames))
+    info.update(extra or {})
     return dict(kind=kind, y=np.stack([f[10] for f in frames]), uv=np.stack([f[11] for f in frames]), meta=meta, info=info)
 
 
@@ -389,6 +408,19 @@ def write_episode(ep: dict, root: str = LAMP_DIR, now: float | None = None) -> s
   return path
 
 
+def append_log(root: str, rows: list, now: float | None = None):
+  """One JSON line per shown signal (and a status line a minute) in <root>/<date>/turn_log.jsonl. Errors are ignored."""
+  try:
+    lt = time.localtime(time.time() if now is None else now)
+    folder = os.path.join(root, time.strftime("%Y%m%d", lt))
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "turn_log.jsonl"), "a") as f:
+      for r in rows:
+        f.write(json.dumps([time.strftime("%H%M%S", lt), r]) + "\n")
+  except OSError:
+    pass
+
+
 # --- the thread ---------------------------------------------------------------------------------------------
 def read_points(path: str = OBJECTS):
   try:
@@ -421,7 +453,7 @@ def run(params, log, make_client, make_submaster, get_option, camera_config, clo
   sm = make_submaster(["deviceState", "carState", "modelV2", "extrinsicsCalibration", "narrowRoadCameraState"])
   client = None
   collector = None
-  next_check, wanted, saved, capture, show = -1e9, False, 0, False, False
+  next_check, wanted, saved, capture, show, next_status = -1e9, False, 0, False, False, -1e9
   while not stop():
     now = clock()
     if now >= next_check:
@@ -486,6 +518,12 @@ def run(params, log, make_client, make_submaster, get_option, camera_config, clo
       with open(turn_file + ".tmp", "w") as f:
         json.dump([clock(), collector.turn_marks(t)], f)
       os.replace(turn_file + ".tmp", turn_file)
+    events, collector.turn_events = collector.turn_events, []
+    if capture and show and (events or now >= next_status):
+      if now >= next_status:
+        next_status = now + 60.
+        events = events + [dict(status=round(t, 1), ms=round(collector.look_ms, 2), cars=collector.turn_cars, v=round(collector.v, 1))]
+      append_log(root, events)
     for ep in (episodes if capture else []):
       path = write_episode(ep, root)
       saved += 1 if path else 0
