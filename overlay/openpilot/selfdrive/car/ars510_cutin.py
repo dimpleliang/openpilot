@@ -16,6 +16,7 @@ branch's driving model; the path and lane lines of this branch's model have not 
 The feature code below must stay exactly as it was when the trees were fitted (tools: ars510_cutin_study, seg6.py); it is
 checked against the fitting data in the tests. It only marks cars on the screen; nothing here reaches the controls.
 """
+import json
 import math
 import os
 
@@ -164,8 +165,27 @@ class CutinPredictor:
         del self.hist[k]
     return out
 
+  def write_classes(self, t: float, points: list, objs: dict, path: str = "/dev/shm/ars510_classes.json"):
+    """For the turn-signal detection (system/ars510_lampcap.py): the radar's own class (2 car, 3 large vehicle, 4 pedestrian,
+    6 two-wheeler, 1 and 5 undecided), width and speed over ground of every object in this record."""
+    try:
+      rows = []
+      for q in points:
+        o = objs.get(q.get('slot'))
+        if o is None or not (math.isfinite(q['dRel']) and math.isfinite(q['yRel'])):
+          continue
+        speed = float(q.get('v_long_ground', NAN))
+        rows.append([round(float(q['dRel']), 2), round(float(q['yRel']), 2), int(o.object_class or 0), round(float(o.width_m or 0.), 1),
+                     round(speed, 2) if math.isfinite(speed) else 0.])
+      with open(path + ".tmp", "w") as f:
+        f.write(json.dumps([t, rows]))
+      os.replace(path + ".tmp", path)
+    except Exception:      # never in the way of the cut-in prediction
+      pass
+
   def update(self, t: float, points: list, objs: dict, yaw: float) -> list:
     """Returns the cars to mark now: [[dRel, yRel, score], ...] (radar convention, left positive)."""
+    self.write_classes(t, points, objs)
     seen = set()
     for tid, dd, y, row in self.features(t, points, objs, yaw):
       seen.add(tid)

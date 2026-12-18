@@ -28,9 +28,9 @@ OPTIONS = [
   ("cutin_mark", "切入預測標記",
    "預測左右車道的車輛即將切入時，在畫面上以加大的標記顯示。僅顯示，不會控制油門或煞車。車速 60 km/h 以上才會標記。"),
   # pictures of neighbouring-lane cars for a turn-signal detector, record only: system/ars510_lampcap.py
-  # first, unvalidated turn-signal classifier; shows the arrow only: system/ars510_lampcap.py + ars510_turnnet.py
+  # turn-signal detection, shows the arrow only: system/ars510_lampcap.py + ars510_turn.py + ars510_patch.py
   ("turn_icon", "轉向訊號提示（測試）",
-   "偵測到左右車道車輛的轉向訊號時，在畫面上顯示方向標記。測試版，辨識尚不準確，僅顯示，不會控制油門或煞車。"),
+   "偵測到前方車輛的轉向訊號時，在畫面上顯示方向標記。測試版，僅顯示，不會控制油門或煞車。「切入預測標記」同時開啟時才能辨識機車。"),
   ("lamp_capture", "左右車道影像記錄",
    "記錄左右車道車輛切入前後的原始畫面，供轉向訊號辨識使用。僅記錄，不會控制油門或煞車。儲存空間有上限，超過時自動清除。"),
 ]
