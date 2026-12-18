@@ -56,6 +56,24 @@ LOST_S = 1.5                 # a car the radar list drops for a moment keeps its
 GATE_D, GATE_Y = 6.0, 1.3    # the same car from one radar list to the next [m]
 FPS_LIMIT = 21
 
+# --- first turn-signal detector (display only, option turn_icon) -------------------------------------------------
+# A small picture classifier fitted on public data (system/ars510_turnnet.py), never measured on this camera. It is
+# here so that the arrow on the screen can be watched against real traffic while data for a proper detector is being
+# collected. One car is looked at per camera picture at most, and only as often as the time budget allows.
+# On the public set, fed the way it is fed here (car centre and an assumed width instead of a hand-drawn box, centre
+# off by 0.15 m): one look with left+right >= 0.7 finds 13 % of the pictures labelled as signalling (18 % for cars
+# wider than 240 px, 5 % below 120 px) and fires on 1.1 % of the others; the side is right 99 % of the time.
+# Expect it to miss most signals, mostly of far cars, and to show some arrows that are wrong.
+TURN_FILE = "/dev/shm/ars510_turn.json"
+PICTURE_M = (2.16, 1.62)           # width and height of the part of the scene given to the classifier [m]
+PICTURE_DROP_M = 0.10              # its centre is this much below the crop centre (cars are about 1.5 m tall)
+TURN_RANGE = (8., 50.)
+TURN_EVERY_S = 0.2                 # one car is looked at this often at most
+TURN_DUTY = 0.2                    # share of one processor core the classifier may use
+TURN_SCORE, TURN_COUNT = 0.75, 2   # left (or right) at least this likely in at least this many looks ...
+TURN_WINDOW_S = 2.0                # ... within this time
+TURN_HOLD_S = 1.5                  # the arrow stays this long after the last detection
+
 
 def rotation(rpy):
   r, p, y = rpy
@@ -82,6 +100,36 @@ class Projector:
     if pt[2] <= 1.:
       return None
     return self.cx + self.focal * pt[0] / pt[2], self.cy + self.focal * pt[1] / pt[2]
+
+
+def car_picture(yc: np.ndarray, uvc: np.ndarray, cx: float, cy: float, px_per_m: float, out_w: int = 160, out_h: int = 120):
+  """RGB picture (out_h, out_w, 3) of the car whose centre is at (cx, cy) in the stored crop, or None when less than
+  three quarters of it lie inside the crop."""
+  h, w = yc.shape
+  hw, hh = PICTURE_M[0] * px_per_m / 2, PICTURE_M[1] * px_per_m / 2
+  cy = cy + PICTURE_DROP_M * px_per_m
+  xs = cx - hw + (np.arange(out_w) + 0.5) * (2 * hw / out_w)
+  ys = cy - hh + (np.arange(out_h) + 0.5) * (2 * hh / out_h)
+  if ((xs >= 0) & (xs < w)).mean() < 0.75 or ((ys >= 0) & (ys < h)).mean() < 0.75:
+    return None
+  xi, yi = np.clip(xs.astype(np.int32), 0, w - 1), np.clip(ys.astype(np.int32), 0, h - 1)
+  y = yc[yi][:, xi].astype(np.float32)
+  uv = uvc[yi // 2][:, xi // 2].astype(np.float32) - 128.
+  u, v = uv[..., 0], uv[..., 1]
+  rgb = np.stack([y + 1.402 * v, y - 0.344 * u - 0.714 * v, y + 1.772 * u], -1)
+  return np.clip(rgb, 0, 255).astype(np.uint8)
+
+
+def turn_decision(looks, t: float):
+  """looks: [(time, p_left, p_right), ...] of one car. Returns "L", "R" or None."""
+  recent = [q for q in looks if t - q[0] <= TURN_WINDOW_S]
+  best = None
+  for side, k in (("L", 1), ("R", 2)):
+    n = sum(1 for q in recent if q[k] >= TURN_SCORE)
+    top = max((q[k] for q in recent), default=0.)
+    if n >= TURN_COUNT and (best is None or top > best[1]):
+      best = (side, top)
+  return best[0] if best else None
 
 
 def crop(y_plane: np.ndarray, uv_plane: np.ndarray, u: float, v: float, step: int):
@@ -117,6 +165,10 @@ class Car:
     self.zone_t = -1e9                  # last time it was a neighbouring-lane car
     self.saved_t = -1e9
     self.pending = None                 # (kind, event time)
+    self.looks: deque = deque(maxlen=12)   # (time, p_left, p_right) from the classifier
+    self.look_t = -1e9
+    self.pic = None                     # what the classifier would be shown now
+    self.turn = None                    # (side, time of the last detection)
 
 
 class Collector:
@@ -133,6 +185,11 @@ class Collector:
     self.points: list = []
     self.t_points = -1e9
     self.last_control = None            # time of the last control episode; None until the first picture
+    self.detect_turn = False            # run the turn-signal classifier (display only)
+    self.turnnet = None                 # loaded on first use; False after a failure
+    self.next_look = -1e9               # processor time budget (perf_counter)
+    self.look_ms = 0.
+    self.timer = time.perf_counter
 
   def on_car_state(self, t: float, v_ego: float, blinker: bool):
     self.v = float(v_ego)
@@ -203,11 +260,16 @@ class Collector:
       got = crop(y_plane, uv_plane, uv[0], uv[1], c.step) if uv else None
       if got is not None:
         c.frames.append((t, c.d, c.y, c.off, got[2], got[3], c.step, self.v, c.soff, frame_id % 16000000, got[0], got[1]))
+        c.pic = None
+        if self.detect_turn and TURN_RANGE[0] < c.d < TURN_RANGE[1] and c.off >= ZONE[0]:
+          c.pic = (got[0], got[1], (uv[0] - got[2]) / c.step, (uv[1] - got[3]) / c.step, self.projector.focal / (c.d + RADAR_TO_CAMERA) / c.step)
       while c.frames and t - c.frames[0][0] > KEEP_S + POST_S:
         c.frames.popleft()
     for c in self.cars:
       if c not in followed and not c.pending:
         c.frames.clear()
+    if self.detect_turn:
+      self.look(t, followed)
     # events
     for c in followed:
       if c.pending or not c.frames or t - c.saved_t < COOLDOWN_S:
@@ -230,6 +292,35 @@ class Collector:
         c.pending, c.saved_t = None, t
         c.frames.clear()
     return out
+
+  def look(self, t: float, followed: list):
+    """Shows one car to the classifier, if one is due and the time budget allows."""
+    if self.turnnet is False:
+      return
+    now = self.timer()
+    due = [c for c in followed if c.pic is not None and t - c.look_t >= TURN_EVERY_S]
+    if not due or now < self.next_look:
+      return
+    c = min(due, key=lambda q: q.look_t)
+    picture = car_picture(*c.pic)
+    c.look_t = t
+    if picture is None:
+      return
+    if self.turnnet is None:
+      from openpilot.system.ars510_turnnet import TurnNet
+      self.turnnet = TurnNet()
+    p = self.turnnet(picture)
+    spent = self.timer() - now
+    self.look_ms += 0.1 * (spent * 1e3 - self.look_ms)
+    self.next_look = now + spent / TURN_DUTY
+    c.looks.append((t, float(p[2]), float(p[3])))
+    side = turn_decision(c.looks, t)
+    if side:
+      c.turn = (side, t)
+
+  def turn_marks(self, t: float) -> list:
+    """[[d, y, "L" | "R"], ...] for the screen: cars whose signal was detected within TURN_HOLD_S."""
+    return [[round(c.d, 1), round(c.y, 2), c.turn[0]] for c in self.cars if c.turn and t - c.turn[1] < TURN_HOLD_S and t - c.t < 0.3]
 
   def episode(self, kind: str, te: float, frames: list) -> dict:
     meta = np.array([[f[0] - te, f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]] for f in frames], np.float32)
@@ -312,20 +403,26 @@ def planes(buf):
 
 
 def run(params, log, make_client, make_submaster, get_option, camera_config, clock=time.monotonic, sleep=time.sleep,
-        root: str = LAMP_DIR, stop=lambda: False):
+        root: str = LAMP_DIR, stop=lambda: False, turn_file: str = TURN_FILE):
   """Loops for ever. Any error ends the collection until the next start of the device; sentryd is not affected."""
   sm = make_submaster(["deviceState", "carState", "modelV2", "extrinsicsCalibration", "narrowRoadCameraState"])
   client = None
   collector = None
-  next_check, wanted, saved = -1e9, False, 0
+  next_check, wanted, saved, capture, show = -1e9, False, 0, False, False
   while not stop():
     now = clock()
     if now >= next_check:
       next_check = now + 2.
       sm.update(0)
-      wanted = bool(get_option(params, "lamp_capture")) and sm.alive["deviceState"] and bool(sm["deviceState"].started)
+      capture, show = bool(get_option(params, "lamp_capture")), bool(get_option(params, "turn_icon"))
+      wanted = (capture or show) and sm.alive["deviceState"] and bool(sm["deviceState"].started)
       if not wanted and client is not None:
         client, collector = None, None
+      if not (wanted and show):
+        try:
+          os.unlink(turn_file)
+        except OSError:
+          pass
     if not wanted:
       sleep(1.)
       continue
@@ -359,7 +456,20 @@ def run(params, log, make_client, make_submaster, get_option, camera_config, clo
     if got is not None and got[0] != collector.t_points:
       collector.on_points(got[0], got[1])
     y, uv = planes(buf)
-    for ep in collector.on_frame(t, y, uv, int(getattr(client, 'frame_id', 0) or 0)):
+    collector.detect_turn = show and collector.turnnet is not False
+    try:
+      episodes = collector.on_frame(t, y, uv, int(getattr(client, 'frame_id', 0) or 0))
+    except Exception as err:
+      if not collector.detect_turn:
+        raise
+      collector.turnnet = False        # the classifier failed: the collection goes on without it
+      log(f"ARS510 turn-signal classifier stopped: {err}")
+      continue
+    if show:
+      with open(turn_file + ".tmp", "w") as f:
+        json.dump([clock(), collector.turn_marks(t)], f)
+      os.replace(turn_file + ".tmp", turn_file)
+    for ep in (episodes if capture else []):
       path = write_episode(ep, root)
       saved += 1 if path else 0
       if path and saved in (1, 10, 100):

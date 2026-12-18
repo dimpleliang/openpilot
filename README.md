@@ -52,12 +52,15 @@ openpilot 內附的繁體中文字型只含原廠介面用到的 449 個字，�
 - 訓練資料來自 sunnypilot 分支的行車模型；本分支模型的路徑與車道線是否有差異尚未比對，實車的準確度要以畫面觀察為準。
 - 預測失敗或模型檔讀不到時只會停用預測，雷達標記照常顯示。
 
-## 方向燈圖示（顯示已就緒，偵測器尚未完成）
-行車畫面已經會畫方向燈圖示：某台車被判定打方向燈時，在它的菱形旁、朝方向燈那一側畫一個 84 px 長的綠色箭頭（左燈畫在左邊並指向左），每秒閃 2 次。位置在黃色切入菱形之外，不會重疊。
+## 轉向訊號提示（測試版，僅顯示，預設關閉）
+設定 → 開發人員 →「轉向訊號提示（測試）」。開啟後，旁邊車道 8～50 m 內的車被判定打方向燈時，在它的菱形旁、朝方向燈那一側畫一個 84 px 長的綠色箭頭（左燈畫在左邊並指向左），每秒閃 2 次，最後一次判定後保留 1.5 秒。**只顯示，不影響油門、煞車或方向盤。**
 
-- 圖示讀取 `/dev/shm/ars510_turn.json`（`[時間, [[距離, 橫向位置, "L" 或 "R"], ...]]`），資料超過 0.4 秒就不顯示。
-- **目前沒有任何程式會寫這個檔案**，所以畫面上還不會出現箭頭；等方向燈偵測器完成後由它寫入。
-- 大小、顏色、閃爍頻率都是 `overlay/.../ars510_cutin_ui.py` 開頭的常數。
+**這是未經實車驗證的第一版，會漏掉大部分方向燈，也會有錯的箭頭。** 目的是讓箭頭先能在真實車流中對照觀察，同時用「左右車道影像記錄」收集資料來做正式的偵測器。
+
+- 判斷方式：每台車每 0.2 秒把車尾小圖（160×120）交給一個小型分類器（`ars510_turnnet.py`，純 numpy，權重 1 MB），2 秒內有 2 次判為同一側（分數 0.75 以上）才顯示。
+- 分類器用公開資料 TLD-LOKI 訓練（日本道路，方向燈樣本約 4,800 張）。以裝置的餵圖方式（雷達給的中心點加假設車寬，中心誤差 0.15 m）在未參與訓練的場景上量到：單張找到 13% 標為打燈的畫面（車寬 240 px 以上 18%、120 px 以下 5%），誤判 1.1%，左右判對 99%。標為打燈的畫面約一半拍到的是熄滅瞬間，所以實際亮燈時的命中率比這個數字高，但沒有量過。
+- 運算上限：分類器最多佔用一個處理器核心的 20%，超過就降低判斷頻率。出錯時只會停用分類器，影像記錄照常。
+- 圖示讀取 `/dev/shm/ars510_turn.json`；大小、顏色、閃爍頻率是 `overlay/.../ars510_cutin_ui.py` 開頭的常數，判定門檻是 `overlay/.../ars510_lampcap.py` 裡 `TURN_` 開頭的常數。
 
 ## 左右車道影像記錄（為方向燈辨識收集資料，預設關閉）
 設定 → 開發人員 →「左右車道影像記錄」。開啟後，行駛中會保留雷達看到的旁邊車道車輛（最多 4 台）最近 4 秒的**原始解析度**前鏡頭小圖（384×192），在兩種情況寫成檔案：
@@ -77,7 +80,7 @@ openpilot 內附的繁體中文字型只含原廠介面用到的 449 個字，�
 ## 結構：自有檔案與掛接（升級官方版本時先看這裡）
 這個分支新增的功能分成兩部分交付：
 
-- `overlay/`：我們自己的檔案，路徑與安裝後相同，開機時原樣複製過去並以 `overlay.sha256` 驗證。修改這些檔案不需要補丁，也不需要為已安裝的版本寫升級步驟。目前有 `selfdrive/controls/lib/ars510_far_rules.py`、`system/sentryd.py`、`selfdrive/ui/layouts/settings/ars510_settings.py`、`common/ars510_options.py`、`selfdrive/car/ars510_cutin.py` 與其模型檔、`selfdrive/ui/onroad/ars510_cutin_ui.py`、`system/ars510_lampcap.py`。
+- `overlay/`：我們自己的檔案，路徑與安裝後相同，開機時原樣複製過去並以 `overlay.sha256` 驗證。修改這些檔案不需要補丁，也不需要為已安裝的版本寫升級步驟。目前有 `selfdrive/controls/lib/ars510_far_rules.py`、`system/sentryd.py`、`selfdrive/ui/layouts/settings/ars510_settings.py`、`common/ars510_options.py`、`selfdrive/car/ars510_cutin.py` 與其模型檔、`selfdrive/ui/onroad/ars510_cutin_ui.py`、`system/ars510_lampcap.py`、`system/ars510_turnnet.py` 與其權重檔。
 - `hooks.patch`：在官方檔案裡加的少數幾行，作用只是呼叫上面的檔案，以 `hooks.sha256` 驗證。涉及五個檔案：`common/params_keys.h`（參數鍵）、`selfdrive/controls/lib/longitudinal_planner.py`（呼叫遠距規則）、`selfdrive/ui/layouts/settings/developer.py`（列出開關）、`system/hardware/hardwared.py`（停車監視期間不進省電）、`system/manager/process_config.py`（註冊 sentryd 與鏡頭條件）。
 
 新增一個開關：在 `overlay/.../ars510_settings.py` 的 `OPTIONS` 加一行即可。這類開關全部存在同一個參數 `ArsOptions`（JSON），以 `common/ars510_options.py` 的 `get_option()` 讀取，不需要再改 `params_keys.h` 或任何補丁。（`TOGGLES` 是較早、各自有參數鍵的開關。）
