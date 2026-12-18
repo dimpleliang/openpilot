@@ -111,9 +111,11 @@ def draw_turn_icons(renderer, rect, rl, now=None):
       continue
     v = [rl.Vector2(a, b) for a, b in p]
     green, dark = rl.Color(*ARROW_GREEN), rl.Color(*ARROW_DARK)
-    # filled: the head and the tail, each triangle given in both windings (raylib only draws one of them)
-    for tri in ((v[0], v[1], v[6]), (v[2], v[3], v[4]), (v[2], v[4], v[5])):
-      rl.draw_triangle(tri[0], tri[1], tri[2], green)
-      rl.draw_triangle(tri[0], tri[2], tri[1], green)
+    # filled with thick lines only (draw_line_ex is what the radar markers already use): the tail as one stroke, the
+    # head as a fan of strokes from the tip to its base
+    tip, neck, near = p[0][0], p[1][0], p[3][0]
+    rl.draw_line_ex(rl.Vector2(near, cy), rl.Vector2(neck, cy), ARROW_HALF * 0.9, green)
+    for k in range(-ARROW_HALF, ARROW_HALF + 1, 3):
+      rl.draw_line_ex(rl.Vector2(tip, cy), rl.Vector2(neck, cy + k), 5, green)
     for start, end in zip(v, v[1:] + v[:1]):
       rl.draw_line_ex(start, end, 5, dark)
