@@ -21,6 +21,13 @@ followed vehicle of the same day's 334 minutes including the lead in my own lane
 events. Shown arrows that were real / not real: 286 / 45 before, 317 / 11 now; on the half of the labels that was kept
 away from tuning 98 / 20 before, 110 / 10 now. 16 real signals shown before are no longer shown, 40 new ones are.
 "faint" events are returned for the log only and are not displayed.
+Revision 14: at close range a steadily lit brake lamp could cross the amber colour test as the picture moved, and two
+arrows appeared on the car directly ahead at 6-9 m. Every arrow on a car now also needs light that the lamp's steady
+state does not have, measured in the plain picture on that corner while the other corner and the high-mount lamp stay as
+they were. Steady-lamp pictures shifted by up to 3 px and brightened or darkened by 10 % give no arrow in 2,054 trials
+(revision 12: 11). Also finds more dim, low-mounted and glaring signals. On the 1,200 labelled events: arrows that were
+real / not real 317 / 11 -> 337 / 10; on the half kept away from tuning 110 / 10 -> 114 / 9; no real signal lost.
+An optional argument `others` (where neighbouring vehicles are in the picture) exists but is not used yet.
 """
 import numpy as np
 def route(radar_class, width_m, ground_speed):
@@ -50,11 +57,12 @@ def score(p):
     y,u,v = p.transpose(2,0,1).astype(np.int16); b,r = 128-u,v-128; s = np.minimum(y+2*b+r-128,4*(b+r)-80)
     return np.pad(np.minimum(s,2*y-96).clip(0,255).astype('u1'),((4,4),(12,12)))
 class Frame:
-    __slots__ = ('large','top','t','p','d','l','z','pk','geom','am','count')
+    __slots__ = ('large','top','t','p','d','l','z','pk','geom','am','count','others')
     def __init__(self,t,p,l,d,large):
         self.top,bottom = (4,52) if large else (10,50); self.t,self.p,self.d,self.large = t,p.copy(),d,large
         self.l = score(p) if l is None else l.copy()
         self.z = self.l[self.top:bottom,12:60],self.l[self.top:bottom,60:108]; self.pk = tuple(int(z.max()) for z in self.z)
+        self.others = ()
         self.geom,self.am,self.count = None,[None,None],[None,None]
     def car(self):
         if self.geom is None: self.geom = body(self.p,self.large,self.d>=55 and not self.large)
@@ -137,6 +145,11 @@ def rear(h,s,y,x,wide):
         small = f.area(s,y,x)<15 and a.p[::3,::3,0].mean()<60 and not f.large
         if (abs(ca-cb)<=8 and (not small or abs(c-C)>3 and abs(ca+cb-2*c)<=12) and max(a.car()[3],b.car()[3])<=13 and min(tails(a,y,ca)[0],tails(b,y,cb)[0])>=24):
             c = C = (ca+cb+1)//2; (l,r,e),(L,R,E) = a.car()[1:],b.car()[1:]
+    # A transient symmetry minimum can move just one frame by half a car.
+    if not wide and abs(c-C)>.35*PX:
+        ca,cb = a.car()[0],b.car()[0]
+        if max(abs(ca-C),abs(cb-C))<=.15*PX:
+            c = (ca+cb+C+1)//3
     dx,dX = (x-c+.5)*(2*s-1),(X-C+.5)*(2*s-1); near,far,margin = (18,43,2) if f.large else (11,32,1)
     if not wide and f.d>=45 and dx<=30: margin = 3
     if wide and max(e,E)<=7 and f.pk[s]>=245 and abs(dx-dX)<=2 and a.p[::3,::3,0].mean()<60: margin = 2
@@ -345,6 +358,7 @@ class Rhythm:
         if len(h)>29: h.pop(0)
         if len(h)<15 or not .59<f.t-h[-15][0]<.82 or f.d>95: return
         a,b,c = h[-15][1],h[-8][1],h[-1][1]
+        self.lag = 14
         def match(s):
             o = 1-s; p,u,m = np.minimum(a[s,:3],c[s,:3]); P,U,M = b[s,:3]
             op,ou,om = np.maximum(a[o,:3],c[o,:3])
@@ -361,7 +375,9 @@ class Rhythm:
                     if v[s,1]>15 or peak<max(125,h[-1-lag//2][1][s,0]+40,v[o,0]+20,c[o,0]+20) or max(v[o,1],c[o,1])>=22: continue
                     if abs(v[s,6]-c[s,6])>7 or not all(13<=abs(t[s,5]-59.5)<=37 and 16<=t[s,6]<=46 for t in (v,c)): continue
                     z = np.array([t[s] for t in r[-4-lag:-lag]+r[-4:]])
-                    if np.max(z[:,8])<=103 and np.ptp(z[:,5])<=17 and np.ptp(z[:,6])<=12: return True
+                    if np.max(z[:,8])<=103 and np.ptp(z[:,5])<=17 and np.ptp(z[:,6])<=12:
+                        self.lag = lag
+                        return True
             if p>=228 and p-P>=55 and p>=op+40 and u>=58 and min(a[s,7],c[s,7])>=100 and inside(5,14,13): return True
             if len(h)<29 or f.t-h[0][0]>1.53 or u<60 or (min(a[s,7],c[s,7])-b[s,7]<4.5 and m<11): return False
             v = np.array([h[0][1],a,c]); z = v[:,s]; y = z[:,7]; d = y.min()-max(b[s,7],h[7][1][s,7])
@@ -379,17 +395,277 @@ class Rhythm:
         if left!=right:
             self.done = True
             return int(right),'confirmed'
-def screen(h,s,u,large,first,prev=None):
+# Both pictures use the same scale. Convert lengths in the rear plane to pixels.
+PX = 120/3.5
+def isolated(on,off,s,x,y,d,first=False):
+    """Separate a new amber emitter from red clipping, motion and brake changes."""
+    if len(on)<3 or len(off)<2: return False
+    close = d<15
+    if not close and min(min(f.pk) for f in off)<120: return True
+    c = int(np.median([f.car()[0] for f in off+on]))
+    # At longer range also protect bright pairs with a central stop lamp.
+    if not close and np.median([N(f.p[:max(6,y-8),c-22:c-2,2]>=170) for f in off])<6: return True
+    k = min(1.,max(0.,(15-d)/5))
+    patch = np.s_[max(0,y-13):y+6,max(0,x-22):x-1]
+    left,right = (-38,-10) if s else (10,38)
+    mirror = np.s_[max(0,y-20):y+12,max(0,c-12+left):c-12+right]
+    centre = np.s_[:max(6,y-8),c-22:c-2]
+    def sample(f):
+        Y,U,V = f.p.astype(np.int16).transpose(2,0,1)
+        b,r = 128-U,V-128
+        # Continuous yellow support with red and neutral pixels suppressed.
+        a = np.minimum(np.minimum(b,2*b-r),np.minimum(3*r,Y-90))
+        amber = (a-15).clip(0)
+        red = np.minimum(Y,2*r).clip(0)
+        def top(v,n=6):
+            return np.partition(v.ravel(),-n)[-n:].mean() if v.size>=n else 0.
+        return (amber[patch].sum(),a[patch].max(),top(Y[patch],12),
+                (Y[patch]-210).clip(0).sum(),f.peak(y,x,13),
+                amber[mirror].sum(),top(red[mirror]),top(red[centre]),
+                Y[6:42:2,12:84:2].mean(),(red[centre]-90).clip(0).sum(),
+                (red[mirror]-90).clip(0).sum(),(Y[mirror]-210).clip(0).sum())
+    readings = np.array([sample(f) for f in on+off])
+    hi = np.median(readings[:len(on)],0)
+    lo = np.median(readings[len(on):],0)
+    amber,hue,bright,white,peak,other,tail,stop,exposure,mount,red,glint = range(12)
+    delta = hi-lo
+    if hi[hue]<32+4*k or delta[amber]<max(28+16*k,.4*lo[amber]): return False
+    # The top twelve samples and the bright tail are independent of U,V.
+    # Saturated peaks carry no evidence even when their hue flickers.
+    scale = min(1.2,max(.8,hi[exposure]/max(lo[exposure],20)))
+    light = hi[bright]-scale*lo[bright]>=16+10*k or delta[white]>=max(40+40*k,.2*lo[white])
+    if not close:
+        return light or hi[hue]>=48 and delta[amber]>=140 and (delta[peak]>=80 or hi[white]>=100)
+    # A second vehicle's corner can overlap the target. Compare the
+    # horizontal extent of bright red columns before the proposed flash.
+    def crowded_side(f):
+        lit = (f.p[max(0,y-14):y+7,:,2]>=195).sum(0)>=2
+        spans = lit.reshape(2,48).sum(1)
+        return spans[s]>=.4*PX and spans[s]>2*spans[1-s]
+    if sum(map(crowded_side,off))*2>len(off): return False
+    if not light and delta[peak]<60+10*k: return False
+    # Both directions matter. A stop lamp turning off can also expose
+    # a yellow fringe. A large transition at a window boundary may
+    # occupy just one sample and disappear in the plateau medians.
+    high = np.maximum(hi,lo)
+    change = abs(delta)
+    if np.ptp(readings[:,stop])>=75 and np.ptp(readings[:,mount])>max(600,.8*readings[:,mount].max()): return False
+    if change[stop]>45-10*k and high[stop]>90: return False
+    if change[mount]>max(260-60*k,.65*high[mount]): return False
+    if change[tail]>50-10*k or change[red]>max(500-100*k,.6*high[red]): return False
+    if change[glint]>max(110-30*k,.5*high[glint]) and high[other]>60: return False
+    if change[other]>max(90-20*k,.4*high[other],min(240,.4*delta[amber])): return False
+    if first and min(hi[other],lo[other])>75 and min(hi[glint],lo[glint])>85: return False
+    return True
+
+def steady_marker(history,on,s,x,y):
+    # Require an actual valley lasting at least three frames at the lamp,
+    # even if a few pixels cross the amber threshold on a steady marker.
+    before = [f for f in history if .09<=on[0].t-f.t<=.60]
+    if len(before)<3: return False
+    def sample(f):
+        # Include the upper six rows used by the large-profile candidate.
+        if y<18 and not f.large: f = Frame(f.t,f.p,f.l,f.d,True)
+        return f.peak(y,x,12),f.area(s,y,x),int(f.patch(s,y,x,11,7).max(initial=0))
+    peak,area,hue = np.median([sample(f) for f in on],0)
+    values = np.array([sample(f) for f in before])
+    base,level,colour = windows(values,3,axis=0).mean(2).min(0)
+    if base<.75*peak or base<110: return False
+    if area>=max(level+4,1.6*level) or hue>=colour+16: return False
+    return True
+def ownership(h,s,u,large,first,x,y,gap,edge,contrast,dy,pair,area,dx):
+    # Prefer the registered pulse, then the red pair, then the radar centre.
+    # A single source pixel spans about (d+1.52)/2650 m in these recordings.
+    tol = max(.03,(h[-1].d+1.52)/2650)
+    width = 1.30 if large else 1.
+    sign = 2*s-1
+    offset = (x+.5-60)*sign/PX
+    reference = u.dx/PX if u else (dx/PX if pair>=18 else offset)
+    if reference>width+tol+.5/PX: return 'width'
+    if u is None and contrast>=400 and (gap/PX>.18 or gap>0 and pair<20 and area<8): return 'outside'
+    # Require a projected corner of a distinct neighbour on the same side,
+    # sustained over the ON frames, plus independent optical disagreement.
+    def conflict(f):
+        c = f.car()[0]
+        return any((b-c)*sign>.85*PX and .5*w<=abs(x+.5-b)<=1.15*w
+                   for b,w in f.others if w>0)
+    if (gap/PX>-.15 and (edge/PX>tol or abs(dy)/PX>.23 or pair<18)
+        and sum(map(conflict,h))*2>len(h)): return 'neighbour'
+    if u is None and pair<18 and contrast>=1000 and min(gap,edge)/PX>tol: return 'edge'
+    if large: return
+    if first and edge/PX>tol and contrast>=1000 and pair>=65 and gap/PX>=-.15 and area<15: return 'edge'
+    # Near the silhouette a small patch above the paired lamps often belongs
+    # to a more distant vehicle. Allow low bumper repeaters.
+    high = dy/PX<-.175 and (y-28)/PX<.145
+    elevated = not u or (u.dy or 0)/PX<=-.08 or first and area<4
+    if high and elevated and pair>=12 and gap/PX>=-.18:
+        if area<12 or pair>=40 or dy/PX<-.27: return 'height'
+    if first and dy/PX>.235 and pair>=50 and gap/PX>=-.15 and area<16: return 'height'
+
+class CoreRepeat:
+    """Pair two compact, bright amber cores separated by a local OFF plateau."""
+    def __init__(self):
+        # Samples store a Frame and (pixel count, x, y) for each side.
+        self.bufs,self.until = ([],[]),-np.inf
+    @staticmethod
+    def core(f,s):
+        if f.pk[s]<150: return ((0,0,0),)*2
+        # Normal amber and a yellower mask for saturated tail lamps.
+        p = f.p[9:47,48*s:48*s+48]
+        y,b,r = p.astype(np.int16).transpose(2,0,1)
+        b,r = 128-b,r-128
+        def patch(mask):
+            j,i = np.nonzero(mask)
+            if not len(i): return 0,0,0
+            return len(i),float(i.mean())+12+48*s,float(j.mean())+13
+        normal = patch((y>=160)&(b>=32)&(r>=12)&(20*r<=23*b))
+        gold = patch((y>=180)&(b>=45)&(r>=5)&(4*r<=3*b))
+        return normal,gold
+    def finished(self,f,b,large,u):
+        # A single completed bright pulse against a stable opposite lamp.
+        if u is None or u.sent or u.strong or u.side>1 or not u.wide or u.end is None: return
+        if not (.22<=u.end-u.t<=.51 and .17<=f.t-u.end<=.22 and u.rise>=20): return
+        if not (.45<=u.dx/PX<=1.0 and u.dy is not None and abs(u.dy)/PX<=.23): return
+        s = u.side
+        on = [v for v in b if u.t<=v[0].t<u.end]
+        edges = [v for v in b if u.t-.21<=v[0].t<u.t-.075 or v[0].t>=u.end+.025]
+        if len(on)<5 or len(edges)<6: return
+        if min(a[1+s][0] for a in on)<6 or max(a[1+s][0] for a in edges)>2: return
+        if any(abs(a[1+s][1]-u.x)>.25*PX or abs(a[1+s][2]-u.y)>.25*PX for a in on): return
+        if min(v[0].pk[s] for v in on)<215 or max(v[0].pk[s] for v in edges)>=165: return
+        other = [v[0].pk[1-s] for v in edges+on]
+        if min(other)<160 or max(other)-min(other)>70: return
+        if not isolated([v[0] for v in on],[v[0] for v in edges],s,u.x,u.y,f.d,True): return
+        if not screen([a[0] for a in on],s,None,large,True,point_xy=(u.x,u.y)): return s,'first'
+    def step(self,f,h,large,mute,event,u):
+        if event and event[1]!='faint': self.until = f.t+1.7
+        if f.t<=self.until or f.d>95:
+            for b in self.bufs: b.clear()
+            return
+        l,r = self.core(f,0),self.core(f,1)
+        for i,b in enumerate(self.bufs):
+            b.append((f,l[i],r[i]))
+            if len(b)>20: b.pop(0)
+        if f.t<=mute: return
+        pulse = self.finished(f,self.bufs[0],large,u)
+        if pulse:
+            self.until = f.t+1.7
+            return pulse
+        for i,b in enumerate(self.bufs):
+            pulse = self.match(f,h,large,b,i)
+            if pulse:
+                self.until = f.t+1.7
+                return pulse
+    def match(self,f,h,large,b,gold):
+        if len(b)<16: return
+        for s in (0,1):
+            if not b[-1][1+s][0]: continue
+            now = b[-4:]
+            def level(v,i=s): return sum(a[1+i][0] for a in v)
+            n = level(now)
+            if n<(24 if gold else 7) or min(a[1+s][0] for a in now)==0: continue
+            # Four samples per plateau. Check the actual clock as well as the lag.
+            for lag in (14,12,16):
+                if len(b)<lag+4 or not .53<=f.t-b[-lag-1][0].t<=.88: continue
+                prev = b[-lag-4:-lag]
+                off = b[-lag//2-4:-lag//2]
+                m = level(prev)
+                if gold:
+                    if min(m,n)<max(24,.40*max(m,n),2*level(off)+8): continue
+                elif min(m,n)<max(7,.35*max(m,n),3*level(off)+4): continue
+                if min(a[1+s][0] for a in prev)==0: continue
+                opp = max(level(now,1-s),level(prev,1-s))
+                low = not gold and min(m,n)>=36 and level(off)<=1 and all(a[1+s][2]>=42 for a in prev+now)
+                if not low and opp>max((.9 if gold else .65)*min(m,n),level(off,1-s)+.25*min(m,n)): continue
+                def centre(v,j): return sum(a[1+s][j] for a in v)/4
+                x,y = centre(now,1),centre(now,2)
+                X,Y = centre(prev,1),centre(prev,2)
+                if abs(x-X)>.36*PX or abs(y-Y)>.34*PX: continue
+                if not all((.24 if gold else .31)*PX<=(u-59.5)*(2*s-1)<=(1.32 if large else 1.08)*PX for u in (x,X)): continue
+                if any(abs(a[1+s][1]-cx)>.26*PX or abs(a[1+s][2]-cy)>.24*PX for v,cx,cy in ((prev,X,Y),(now,x,y)) for a in v): continue
+                # Estimate the displacement in each flash independently. A bad
+                # symmetry fit gets less weight than the radar centre.
+                def describe(v,x):
+                    c,l,r,e = np.median([a[0].car() for a in v],0)
+                    dx = (x+.5-c)*(2*s-1)
+                    if e>10: dx = (dx+(x-59.5)*(2*s-1))*.5
+                    peak,opp,hue = np.median([(a[0].pk[s],a[0].pk[1-s],a[0].amber(s).max()) for a in v],0)
+                    return dx,dx-(r if s else l),peak,opp,hue
+                dx,g,p,q,u = describe(now,x)
+                dX,G,P,Q,U = describe(prev,X)
+                if min(dx,dX)<.36*PX or max(dx,dX)>(1.24 if large else 1.)*PX: continue
+                if max(g,G)>.04*PX or abs(dx-dX)>.24*PX: continue
+                # A centroid of separate bright markers can fall on blank
+                # paint. Check that the clipped core exists at the centroid.
+                if min(p,P)>=245 and not gold:
+                    def local(v,i,j):
+                        return sum(a[0].area(s,round(j),round(i)) for a in v)
+                    if min(local(now,x,y)/n,local(prev,X,Y)/m)<.35: continue
+                valley = [v[0] for v in off]
+                if not all(isolated([v[0] for v in group],valley,s,round(i),round(j),f.d)
+                           for group,i,j in ((now,x,y),(prev,X,Y))): continue
+                # Low bumper lamps sit below steady red clusters.
+                if (low and opp<min(m,n) and opp-level(off,1-s)<.4*min(m,n)
+                    and min(p,P)>=220 and abs(y-Y)<.10*PX and max(g,G)<=0 and abs(dx-dX)<.20*PX):
+                    if not screen(h,s,None,large,False,point_xy=(round(x),round(y))):return s,'confirmed'
+                    continue
+                if gold:
+                    if min(y,Y)<20 or min(p,P)<220 or min(tails(a[0],round(y),a[0].car()[0])[1] for a in now)<32: continue
+                    if opp>.55*min(m,n):
+                        if min(m,n)<40 or max(g,G)>-.06*PX: continue
+                        if level(now,1-s)>.7*n and level(prev,1-s)>.7*m: continue
+                        if min(y,Y)>40 and level(off,1-s)<.3*opp: continue
+                    # Reject changes in hue alone. In glare require both ON
+                    # windows to add a bright core above the intervening valley.
+                    def light(v):
+                        def counts(frame):
+                            y,u,r = frame.p[9:47,48*s:48*s+48].transpose(2,0,1)
+                            return N(y>240),N((y>=210)&(r<150)&(u<100))
+                        return np.mean([counts(a[0]) for a in v],0)
+                    white,yellow = np.minimum(light(now),light(prev))-light(off)
+                    if white<6 and yellow<5: continue
+                    if screen([a[0] for a in prev],s,None,large,False,point_xy=(round(X),round(Y))): continue
+                    if not screen(h,s,None,large,False,point_xy=(round(x),round(y))):
+                        return s,'confirmed'
+                    continue
+                trough = np.median([a[0].pk[s] for a in off])
+                colour = np.median([a[0].amber(s).max() for a in off])
+                clear = min(y,Y)>20 and max(q,Q)<150 and min(p,P)>max(160,trough+75,q+60,Q+60) and min(u,U)>=max(38,colour+15)
+                clipped = not clear and min(p,P)>=245 and min(u,U)>=max(40,colour+20)
+                if clipped and (opp>.65*min(m,n) or trough<180 or level(off,1-s)>min(m,n)): continue
+                # Two clipped peaks can come from oncoming headlamps. Require a rear reference.
+                if min(p,P)>=245 and max(np.median([tails(a[0],round(cy),a[0].car()[0])[1] for a in v])
+                                   for v,cy in ((prev,Y),(now,y)))<18: continue
+                # A pitch change can sweep BOTH illuminated corners out of a
+                # crop. Their simultaneous disappearance is not a local OFF.
+                if clipped:
+                    other = min(level(prev,1-s),level(now,1-s))
+                    if other>=max(16,.35*min(m,n)) and level(off,1-s)<=.25*other: continue
+                if clipped and min(m,n)<36:
+                    if colour>12 and (min(m,n)<10 or min(u,U)<50): continue
+                    clipped = (colour<32 and abs(x-X)<.18*PX and abs(y-Y)<.2*PX and
+                               np.median([tails(a[0],round(y),a[0].car()[0])[1] for a in now])>=32)
+                if not (clear or clipped): continue
+                if not screen(h,s,None,large,False,point_xy=(round(x),round(y))):
+                    return s,'confirmed'
+                return
+
+def lamp_point(on,s):
+    def point(f):
+        a = f.amber(s) if f.amber(s).max()>=20 else f.z[s]
+        j,i = divmod(int(a.argmax()),48)
+        return i+12+48*s,j+10
+    return np.median([point(f) for f in on],0).astype(int)
+
+def screen(h,s,u,large,first,prev=None,point_xy=None,history=None,anchor=None):
     # Recheck the actual luminous patch, including rhythm-only rescues.
     on = h[-4:] if u is None else [f for f in h if f.t>=u.t]
-    if len(on)>4: return  # Partial opening pulse already checked by clipped().
     off = h[:2]
+    if len(on)>4:
+        # The opening pulse has already closed. Use its stored rise window.
+        on,off = u.views
     if u is None:
-        def point(f):
-            a = f.amber(s) if f.amber(s).max()>=20 else f.z[s]
-            j,i = divmod(int(a.argmax()),48)
-            return i+12+48*s,j+10
-        x,y = np.median([point(f) for f in on],0).astype(int)
+        x,y = point_xy or lamp_point(on,s)
     else: x,y = u.x,u.y
     def measure(f):
         c,l,r,_ = f.car()
@@ -400,23 +676,33 @@ def screen(h,s,u,large,first,prev=None):
         p = f.p.astype(np.int16); z = p[:,:,2]-128-(128-p[:,:,1]).clip(0)//2
         def line(sign):
             d = (np.arange(96)+12.5-c)*sign
-            return np.convolve(z[:,(d>=10)&(d<=32)].max(1).clip(0),np.ones(4)*.25,'valid')
+            return np.convolve(z[:,(d>=.29*PX)&(d<=.94*PX)].max(1).clip(0),np.ones(4)*.25,'valid')
         pair = np.minimum(line(-1),line(1))
         v = p[:,:,0]; g = abs(v[:,2:]-v[:,:-2]).clip(0,50).sum(0)
-        d = np.arange(18,35); a = g[(c-13+(2*s-1)*d).clip(0,93)]
+        d = np.arange(round(.525*PX),round(PX)+1); a = g[(c-13+(2*s-1)*d).clip(0,93)]
         dx = (X-c+.5)*(2*s-1)
-        return dx-(r if s else l),dx-d[a.argmax()],a.max(),Y-pair.argmax()-5.5,pair.max(),f.area(s,y,x)
-    gap,edge,contrast,dy,pair,area = np.median([measure(f) for f in on],0)
-    if u is None and contrast>=400 and (gap>6 or gap>0 and pair<20 and area<8): return 'outside'
+        return dx-(r if s else l),dx-d[a.argmax()],a.max(),Y-pair.argmax()-5.5,pair.max(),f.area(s,y,x),dx
+    gap,edge,contrast,dy,pair,area,dx = np.median([measure(f) for f in on],0)
+    if large and history and steady_marker(history,on,s,x,y): return 'marker'
+    if point_xy and not large and pair>=30 and dy/PX<-.175 and gap/PX>-.20: return 'height'
+    # A rhythm detection can coincide with a valid but weak registered
+    # pulse. Use its OFF-frame centre when glare corrupts ON symmetry.
+    if (u is None and anchor and anchor.side==s and anchor.wide and anchor.rise>=20
+        and on[0].t<=anchor.t<=on[-1].t and abs(anchor.x-x)<=6 and abs(anchor.y-y)<=6
+        and pair>=40 and area>=20):
+        dx = anchor.dx
+    reason = ownership(on,s,u,large,first,x,y,gap,edge,contrast,dy,pair,area,dx)
+    if reason: return reason
     if not large:
-        if first and edge>1 and contrast>=1000 and pair>=65 and gap>=-5 and area<15: return 'edge'
-        if gap>=-6 and dy<-6 and pair>=12 and y<33 and (area<12 or pair>=40 or dy<-9) and (not u or (u.dy or 0)<=-3 or first and area<4): return 'height'
-        if first and dy>8 and pair>=50 and gap>=-5 and area<16: return 'height'
         if u and prev and not (u.strong or prev.strong) and pair<25 and area<4 and y<=28: return 'speck'
     if u is None:
         if min(f.broad(s) for f in on)>150 and area<75: return 'flood'
         return
-    if not first and prev and u.dy is None and prev.dy is None and abs(u.x-prev.x)>10 and abs(u.dx-prev.dx)>5: return 'drift'
+    if not first and prev and u.dy is None and prev.dy is None:
+        shift = abs(u.dx-prev.dx)/PX
+        if abs(u.x-prev.x)>.30*PX and shift>.15: return 'drift'
+        if shift>.11 and dy/PX<-.15 and pair<18: return 'drift'
+    if not isolated(on,off,s,x,y,h[-1].d,first): return 'light'
     base = min(f.area(s,y,x) for f in off)
     if not u.wide and min(f.pk[1-s] for f in off)>=175 and area<=base+2 and gap>=-8: return 'steady'
     if first and not large:
@@ -425,6 +711,11 @@ def screen(h,s,u,large,first,prev=None):
             b = f.p[:max(6,y-8),c-22:c-2]
             return N((b[:,:,2]>=165)&(b[:,:,0]>=92))
         red = max(map(high,off)); opp = max(f.pk[1-s] for f in off)
+        # A small first displaced vertically by pitch or an upper
+        # reflection needs repetition when there is already a red pair.
+        if pair>=40 and area<6:
+            if dy<-.25*PX and (u.dy or 0)<-.15*PX: return 'height'
+            if min(min(v.pk) for v in off)>=120 and len(on)<4: return 'wait'
         if min(map(high,on))>=red+7: return 'stop'
         if min(map(high,on))>=8 and area<12 or min(f.pk[1-s] for f in off)>=180 and area<5:
             u.wait = opp,red,high
@@ -436,25 +727,46 @@ def release(f,u):
         u.wait = None
     elif u.end is not None:
         u.wait = None
-        if .22<=u.end-u.t<=.55: return u.side,'first'
+        if .22<=u.end-u.t<=.55 and (f.d>=15 or isolated(*u.views,u.side,u.x,u.y,f.d,True)):
+            return u.side,'first'
 class CarDetector:
     def __init__(self,profile='car',audit=None):
         if profile not in ('car','large'): raise ValueError(profile)
         self.large,self.audit = profile=='large',audit
-        self.h,self.head,self.last,self.mute = [],[],None,-np.inf; self.lock = LockIn(); self.rhythm = Rhythm()
-    def step(self,t,P,Lamp,d):
+        self.reset()
+    def reset(self):
+        self.h,self.head,self.last,self.mute = [],[],None,-np.inf
+        self.lock,self.rhythm = LockIn(),Rhythm()
+        self.repeat,self.history = CoreRepeat(),[]
+    def step(self,t,P,Lamp,d,others=None):
         prev = self.last
         e = self.primary(t,P,Lamp,d); f = self.h[-1]
+        if len(self.h)==1: prev = None
+        if others is not None: f.others = tuple(others)
+        self.history.append(f)
+        if len(self.history)>24: self.history.pop(0)
         event = self.rhythm.step(f,self.large,self.mute,e)
         if event and event[1] in ('first','confirmed'):
             u = self.last if e else None
-            if screen(self.h,event[0],u,self.large,event[1]=='first',prev): event = None
+            if screen(self.h,event[0],u,self.large,event[1]=='first',prev,history=self.history,anchor=self.last):
+                event = None
+            elif not u:
+                lag = self.rhythm.lag
+                h,s = self.history,event[0]
+                half = lag//2
+                off = h[-half-4:-half]
+                for on in (h[-4:],h[-lag-4:-lag]):
+                    if not isolated(on,off,s,*lamp_point(on,s),f.d):
+                        event = None
+                        break
         elif not event: event = release(f,self.last)
-        return self.lock.step(f,self.last,self.mute,event)
+        rescue = self.repeat.step(f,self.h,self.large,self.mute,event,self.last)
+        return self.lock.step(f,self.last,self.mute,event or rescue)
     def primary(self,t,P,Lamp,d):
         t,h = float(t),self.h
         if h and not 0<t-h[-1].t<=.13:
-            h.clear(); self.lock = LockIn(); self.rhythm = Rhythm(); self.head,self.last,self.mute = [],None,-np.inf
+            self.reset()
+            h = self.h
         if len(h)==7: h.pop(0)
         h.append(Frame(t,P,Lamp,d,False))
         if self.head is not None:
@@ -489,17 +801,23 @@ class CarDetector:
             self.mute = max(self.mute,f.t+.25); return
         elif f.t<=self.mute or veto(h,u): return
         if u.side<2: u.strong = (u.strong or u.extra) and f.broad(1-u.side)<110 and (not u.wide or 16<=u.x<=103) and (u.y>=16 or u.extra)
+        u.views = [v for v in self.h if v.t>=u.t],self.h[:2]
         self.last = u
         if u.repeats(prev):
             if u.side<2 and u.wide and prev.wide and max(u.rise,prev.rise)<19 and not (u.strong and prev.strong or u.glare and prev.glare and .22<=prev.end-prev.t<=.62):
-                if not getattr(prev,'weak',False): u.weak = True; return
+                fixed = (self.large and min(u.rise,prev.rise)>=5 and .23<=prev.end-prev.t<=.5
+                         and abs(u.x-prev.x)<=.15*PX and abs(u.y-prev.y)<=.12*PX
+                         and min(v.patch(u.side,u.y,u.x).max(initial=0) for v in h[3:])>=55)
+                if not fixed and not getattr(prev,'weak',False):
+                    u.weak = True
+                    return
             u.sent = True
             if u.side<2: return u.side,'confirmed'
             if not prev.sent: return 0,'hazard'
         elif u.side<2 and u.strong and (not u.wide or u.rise>=9 or u.compact) and (not prev or f.t-prev.t>1.5 or not (prev.sent or prev.strong)): return u.side,'first'
-def detect3(t,P,Lamp,d,profile='car'):
+def detect3(t,P,Lamp,d,profile='car',others=None):
     det = CarDetector(profile)
-    return [(i,*e) for i,x in enumerate(t) if (e:=det.step(x,P[i],None if Lamp is None else Lamp[i],d[i]))]
+    return [(i,*e) for i,x in enumerate(t) if (e:=det.step(x,P[i],None if Lamp is None else Lamp[i],d[i],None if others is None else others[i]))]
 def _yuv(p):
     b,g,r = p.transpose(2,0,1).astype(np.int16)
     y = (15*b + 75*g + 38*r + 64) >> 7
