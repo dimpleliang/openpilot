@@ -28,11 +28,14 @@ from collections import deque
 
 import numpy as np
 
-VERSION = 5   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
+VERSION = 6   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
               #    controls picked at random, association by lowest cost with predicted distance
               # 3: no speed limit, a control every 60 s, 16 GB
               # 4: turn signals by ars510_turn.py (rhythm of the lamp, routed by the radar's class) instead of the picture classifier
               # 5: every signal the detection shows is saved as a "turn" episode and as a line in turn_log.jsonl, for review
+              # 6: with the turn-signal display on, the lead in my own lane and vehicles up to 6 m from my path are watched too,
+              #    up to 6 vehicles (was: neighbouring lanes only, 4); the log line of a shown signal ends with the vehicle's
+              #    offset from my path [m, left positive]
 LAMP_DIR = os.environ.get("LAMP_DIR", "/data/media/0/lampcap")
 OBJECTS = "/dev/shm/ars510_objects.json"      # written by selfdrive/car/ars_observer.py: [time, [[d, y], ...]]
 TOTAL_LIMIT_MB = 16000       # about 1,600 full episodes
@@ -71,7 +74,9 @@ CLASS_FILE = "/dev/shm/ars510_classes.json"   # [time, [[d, y, class, width, spe
 TURN_RANGE = (6., 95.)             # cars; on the recordings 6 of the 8 known signals beyond 60 m are found with 95 m, 3 with 80 m
 SCOOTER_RANGE = (5., 40.)
 TURN_BUDGET_MS = 12.               # mean time per camera picture the detection may take; above it fewer vehicles are watched
-TURN_CARS = 4
+TURN_CARS = 6
+TURN_FOLLOW = 6                    # vehicles whose pictures are kept while the turn-signal display is on
+TURN_ZONE = 6.0                    # ... every vehicle this near my path [m], my own lane included
 TURN_BEFORE_S, TURN_AFTER_S = 2.5, 2.0   # a "turn" episode: the pictures around the flash that first drew the arrow
 TURN_CLIP_GAP_S = 8.               # at most one such episode in this time, and one per vehicle in COOLDOWN_S
 TURN_HOLD_S = 1.5                  # the arrow stays this long after the last confirmed flash
@@ -226,8 +231,10 @@ class Collector:
       c.off = abs(c.soff)
       if ZONE[0] <= c.off < ZONE[1] and BUFFER_D[0] < c.d < BUFFER_D[1]:
         c.zone_t = t
-    # pictures for the nearest cars that are, or just were, in a neighbouring lane
-    followed = sorted((c for c in live if t - c.zone_t < KEEP_S or c.pending), key=lambda c: c.d)[:MAX_CARS]
+      elif self.detect_turn and c.off < TURN_ZONE and BUFFER_D[0] < c.d < BUFFER_D[1]:
+        c.zone_t = t                    # version 6: the lead in my own lane and the lane beyond the next one are watched as well
+    # pictures for the nearest cars that are, or just were, in a neighbouring lane (with the turn-signal display: in any lane near me)
+    followed = sorted((c for c in live if t - c.zone_t < KEEP_S or c.pending), key=lambda c: c.d)[:TURN_FOLLOW if self.detect_turn else MAX_CARS]
     for c in followed:
       if c.d < NEAR_M:
         c.step = 2
@@ -330,7 +337,7 @@ class Collector:
         # "first": one strong flash on one side. On the recordings 47 of 66 were confirmed 0.7 s later, and of the 12 others
         # looked at by eye at least 10 were real signals, none on the wrong side: shown at once, for a shorter time.
         c.turn = ("L" if event[0] == 0 else "R", t, TURN_HOLD_S if event[1] == "confirmed" else FIRST_HOLD_S)
-        self.turn_events.append((round(t, 2), c.uid, round(c.d, 1), round(c.y, 2), c.turn[0], event[1], route))
+        self.turn_events.append((round(t, 2), c.uid, round(c.d, 1), round(c.y, 2), c.turn[0], event[1], route, round(c.soff, 2)))
         if c.clip is None and c.frames and t - c.clip_t >= COOLDOWN_S and t - self.last_clip >= TURN_CLIP_GAP_S:
           c.clip = (t, dict(side=c.turn[0], event=event[1], route=route, uid=c.uid))
           c.clip_t = self.last_clip = t
