@@ -28,7 +28,7 @@ from collections import deque
 
 import numpy as np
 
-VERSION = 7   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
+VERSION = 8   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
               #    controls picked at random, association by lowest cost with predicted distance
               # 3: no speed limit, a control every 60 s, 16 GB
               # 4: turn signals by ars510_turn.py (rhythm of the lamp, routed by the radar's class) instead of the picture classifier
@@ -37,6 +37,8 @@ VERSION = 7   # 2: 2x2 mean instead of every second pixel, switch-over with hyst
               #    up to 6 vehicles (was: neighbouring lanes only, 4); the log line of a shown signal ends with the vehicle's
               #    offset from my path [m, left positive]
               # 7: the number of watched vehicles adapts to the time the device needs, both ways; cheaper pictures (ars510_patch 2)
+              # 8: the car pictures come from a compiled helper when the device could build it (ars510_patch 3; same bytes);
+              #    the status line says which is in use (pic: c / numpy / building)
 LAMP_DIR = os.environ.get("LAMP_DIR", "/data/media/0/lampcap")
 OBJECTS = "/dev/shm/ars510_objects.json"      # written by selfdrive/car/ars_observer.py: [time, [[d, y], ...]]
 TOTAL_LIMIT_MB = 16000       # about 1,600 full episodes
@@ -549,7 +551,8 @@ def run(params, log, make_client, make_submaster, get_option, camera_config, clo
     if capture and show and (events or now >= next_status):
       if now >= next_status:
         next_status = now + 60.
-        events = events + [dict(status=round(t, 1), ms=round(collector.look_ms, 2), cars=collector.turn_cars, v=round(collector.v, 1))]
+        events = events + [dict(status=round(t, 1), ms=round(collector.look_ms, 2), cars=collector.turn_cars, v=round(collector.v, 1),
+                                pic=getattr(collector.turn[1], 'helper_state', lambda: '?')() if collector.turn else '-')]
       append_log(root, events)
     for ep in (episodes if capture else []):
       path = write_episode(ep, root)
