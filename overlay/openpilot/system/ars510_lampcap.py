@@ -28,7 +28,7 @@ from collections import deque
 
 import numpy as np
 
-VERSION = 6   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
+VERSION = 7   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
               #    controls picked at random, association by lowest cost with predicted distance
               # 3: no speed limit, a control every 60 s, 16 GB
               # 4: turn signals by ars510_turn.py (rhythm of the lamp, routed by the radar's class) instead of the picture classifier
@@ -36,6 +36,7 @@ VERSION = 6   # 2: 2x2 mean instead of every second pixel, switch-over with hyst
               # 6: with the turn-signal display on, the lead in my own lane and vehicles up to 6 m from my path are watched too,
               #    up to 6 vehicles (was: neighbouring lanes only, 4); the log line of a shown signal ends with the vehicle's
               #    offset from my path [m, left positive]
+              # 7: the number of watched vehicles adapts to the time the device needs, both ways; cheaper pictures (ars510_patch 2)
 LAMP_DIR = os.environ.get("LAMP_DIR", "/data/media/0/lampcap")
 OBJECTS = "/dev/shm/ars510_objects.json"      # written by selfdrive/car/ars_observer.py: [time, [[d, y], ...]]
 TOTAL_LIMIT_MB = 16000       # about 1,600 full episodes
@@ -73,7 +74,11 @@ TURN_FILE = "/dev/shm/ars510_turn.json"
 CLASS_FILE = "/dev/shm/ars510_classes.json"   # [time, [[d, y, class, width, speed over ground], ...]]
 TURN_RANGE = (6., 95.)             # cars; on the recordings 6 of the 8 known signals beyond 60 m are found with 95 m, 3 with 80 m
 SCOOTER_RANGE = (5., 40.)
-TURN_BUDGET_MS = 12.               # mean time per camera picture the detection may take; above it fewer vehicles are watched
+TURN_BUDGET_MS = 30.               # mean time per camera picture the detection may take (a picture comes every 50 ms); above it fewer
+                                   # vehicles are watched, the nearest ones, and more again when there is room (measured on the device,
+                                   # little cores: about 9 ms per near vehicle with ars510_patch version 2, 24 ms with version 1)
+TURN_ADAPT_S = 5.                  # the number of watched vehicles changes at most this often
+TURN_PAUSE_S = 10.                 # one vehicle alone over three budgets: no detection for this long, then one vehicle again
 TURN_CARS = 6
 TURN_FOLLOW = 6                    # vehicles whose pictures are kept while the turn-signal display is on
 TURN_ZONE = 6.0                    # ... every vehicle this near my path [m], my own lane included
@@ -168,7 +173,8 @@ class Collector:
     self.turn = None                    # (ars510_turn, ars510_patch), loaded on first use; False after a failure
     self.classes, self.t_classes = [], -1e9
     self.look_ms = 0.                   # mean time per camera picture spent on the detection
-    self.turn_cars = TURN_CARS
+    self.turn_cars = min(TURN_CARS, 2)   # starts low and grows while the time per picture allows
+    self.adapt_t, self.pause_until = 0., 0.
     self.turn_events = []               # (t, uid, d, y, side, kind, route) since the last call of the thread, for the log
     self.last_clip = -1e9
     self.timer = time.perf_counter
@@ -310,14 +316,16 @@ class Collector:
       from openpilot.system import ars510_turn, ars510_patch
       self.turn = (ars510_turn, ars510_patch)
     turn, patch = self.turn
-    start = self.timer()
+    if t < self.pause_until:
+      return
+    start = self.timer(); watched = 0
     for n, c in enumerate(followed):
       route = self.route_of(c, turn) if n < self.turn_cars else None
       lo, hi = SCOOTER_RANGE if route == "scooter" else TURN_RANGE
       if route is None or not lo < c.d < hi:
         c.det = None
         continue
-      c.kind = route
+      c.kind = route; watched += 1
       d_cam = c.d + RADAR_TO_CAMERA
       uv = self.projector(d_cam, c.y, 0.8 if route == "scooter" else 0.9)
       if uv is None:
@@ -342,11 +350,22 @@ class Collector:
           c.clip = (t, dict(side=c.turn[0], event=event[1], route=route, uid=c.uid))
           c.clip_t = self.last_clip = t
     self.look_ms += 0.05 * ((self.timer() - start) * 1e3 - self.look_ms)
-    if self.look_ms > TURN_BUDGET_MS and self.turn_cars > 1:
-      self.turn_cars -= 1               # too slow on this device: watch fewer vehicles (the nearest ones)
-      self.look_ms = 0.
-    elif self.look_ms > 3 * TURN_BUDGET_MS:
-      raise RuntimeError(f"turn-signal detection takes {self.look_ms:.0f} ms a picture")
+    # Version 7: the number of watched vehicles follows the time the device really needs, down and up again. (Until version 6
+    # it only went down, and on the device one near vehicle alone took 24 ms: one vehicle was watched for the whole drive,
+    # and above 36 ms the detection stopped until the next start.)
+    if not self.adapt_t:
+      self.adapt_t = t                  # the first seconds only fill the average
+    if t - self.adapt_t >= TURN_ADAPT_S:
+      if self.look_ms > 3 * TURN_BUDGET_MS and self.turn_cars <= 1:
+        self.pause_until, self.adapt_t, self.look_ms = t + TURN_PAUSE_S, t + TURN_PAUSE_S, 0.
+        for c in followed:
+          c.det = None
+      elif self.look_ms > TURN_BUDGET_MS and self.turn_cars > 1:
+        self.turn_cars -= 1             # too slow: fewer vehicles (the nearest ones)
+        self.adapt_t = t
+      elif self.turn_cars < TURN_CARS and watched >= self.turn_cars and self.look_ms * (self.turn_cars + 1) < 0.8 * TURN_BUDGET_MS * self.turn_cars:
+        self.turn_cars += 1             # room for one more
+        self.adapt_t = t
 
   def turn_marks(self, t: float) -> list:
     """[[d, y, "L" | "R"], ...] for the screen: vehicles whose signal was detected within the last TURN_HOLD_S (FIRST_HOLD_S after a first flash)."""
