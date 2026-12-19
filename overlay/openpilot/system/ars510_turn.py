@@ -28,6 +28,11 @@ they were. Steady-lamp pictures shifted by up to 3 px and brightened or darkened
 (revision 12: 11). Also finds more dim, low-mounted and glaring signals. On the 1,200 labelled events: arrows that were
 real / not real 317 / 11 -> 337 / 10; on the half kept away from tuning 110 / 10 -> 114 / 9; no real signal lost.
 An optional argument `others` (where neighbouring vehicles are in the picture) exists but is not used yet.
+Revision 18: the steadily lit red area of each side is remembered; amber or bright growth beside it counts as evidence even
+while the brake lamp itself is saturated (a car braking and signalling at once), and a few missing pictures are treated
+as unknown instead of as "lamp off". Same labelled results as revision 14 (337 real / 10 not real arrows; 114 / 9 on the
+labels kept away from tuning), one more real signal found there, signalled lane changes seen by radar 98 -> 101 of 111,
+no more disagreement under +-1 pixel-value noise than before (59 vs 61), no arrow on steady lamps under picture jitter.
 """
 import numpy as np
 def route(radar_class, width_m, ground_speed):
@@ -56,25 +61,46 @@ def body(p,large,far=False):
 def score(p):
     y,u,v = p.transpose(2,0,1).astype(np.int16); b,r = 128-u,v-128; s = np.minimum(y+2*b+r-128,4*(b+r)-80)
     return np.pad(np.minimum(s,2*y-96).clip(0,255).astype('u1'),((4,4),(12,12)))
+# Compute the shared colour tests once. Bits 0..7 hold the original
+# amber strength. The upper bits select steady red, normal and gold
+# cores, and bright pixels. Keep the Y and UV cutoffs independent.
+_RED, _CORE, _GOLD, _HOT = 256,512,1024,2048
+def _uv(u,v):
+    b,r = 128-u,v-128
+    ok = (r>=7)&(5*r>=2*b)&(2*r<=3*b)&(b>=16)
+    strength = np.where(ok,np.minimum(b,2*b-r),0).astype(np.uint16)
+    normal = (b>=32)&(r>=12)&(20*r<=23*b)
+    gold = (b>=45)&(r>=5)&(4*r<=3*b)
+    return strength | ((v>=168)*_RED) | (normal*_CORE) | (gold*_GOLD) | _HOT
+def _luma(y):
+    return ((y>=115)*255) | ((y>=55)*_RED) | ((y>=160)*_CORE) | ((y>=180)*_GOLD) | ((y>230)*_HOT)
+def _tables():
+    v,u = np.ogrid[:256,:256]
+    return _uv(u,v).astype(np.uint16).ravel(),_luma(v[:,0]).astype(np.uint16)
+_UV, _Y = _tables()
+def _colours(p):
+    if p.dtype==np.uint8:
+        # Pixel order is Y,U,V. Interpret the last two bytes as U+256*V.
+        return _UV[p[:,:,1:].view('<u2')[:,:,0]] & _Y[p[:,:,0]]
+    y,u,v = p.astype(np.int16).transpose(2,0,1)
+    return (_uv(u,v)&_luma(y)).astype(np.uint16)
 class Frame:
-    __slots__ = ('large','top','t','p','d','l','z','pk','geom','am','count','others')
+    __slots__ = ('large','top','t','p','d','l','z','pk','geom','am','count','mask','others')
     def __init__(self,t,p,l,d,large):
         self.top,bottom = (4,52) if large else (10,50); self.t,self.p,self.d,self.large = t,p.copy(),d,large
         self.l = score(p) if l is None else l.copy()
         self.z = self.l[self.top:bottom,12:60],self.l[self.top:bottom,60:108]; self.pk = tuple(int(z.max()) for z in self.z)
         self.others = ()
-        self.geom,self.am,self.count = None,[None,None],[None,None]
+        self.mask = _colours(self.p)
+        # Casting to a byte extracts the low eight bits for each fixed half.
+        strength = self.mask if large else self.mask[6:46]
+        self.am = strength.reshape(-1,2,48).transpose(1,0,2).astype(np.uint8,order='C')
+        self.geom,self.count = None,[None,None]
     def car(self):
         if self.geom is None: self.geom = body(self.p,self.large,self.d>=55 and not self.large)
         return self.geom
     def peak(self,y,x,w=8): return int(self.l[max(0,y-5):y+6,max(0,x-w):x+w+1].max())
-    def amber(self,s):
-        if self.am[s] is None:
-            p = self.p if self.large else self.p[6:46]
-            Y,U,V = p[:,48*s:48*s+48].astype(np.int16).transpose(2,0,1); b,r = 128-U,V-128
-            ok = (Y>=115)&(r>=7)&(5*r>=2*b)&(2*r<=3*b)&(b>=16)
-            self.am[s] = np.where(ok,np.minimum(b,2*b-r),0).astype(np.uint8)
-        return self.am[s]
+    def amber(self,s): return self.am[s]
     def patch(self,s,y,x,w=8,h=5):
         j,i = y-self.top,x-12-48*s; return self.amber(s)[max(0,j-h):j+h+1,max(0,i-w):i+w+1]
     def area(self,s,y,x): a = self.patch(s,y,x,11,7); return (N(a>=15)+N(a>=21))*.5
@@ -511,16 +537,12 @@ class CoreRepeat:
     def core(f,s):
         if f.pk[s]<150: return ((0,0,0),)*2
         # Normal amber and a yellower mask for saturated tail lamps.
-        p = f.p[9:47,48*s:48*s+48]
-        y,b,r = p.astype(np.int16).transpose(2,0,1)
-        b,r = 128-b,r-128
+        flags = f.mask[9:47,48*s:48*s+48]
         def patch(mask):
             j,i = np.nonzero(mask)
             if not len(i): return 0,0,0
             return len(i),float(i.mean())+12+48*s,float(j.mean())+13
-        normal = patch((y>=160)&(b>=32)&(r>=12)&(20*r<=23*b))
-        gold = patch((y>=180)&(b>=45)&(r>=5)&(4*r<=3*b))
-        return normal,gold
+        return patch(flags&_CORE),patch(flags&_GOLD)
     def finished(self,f,b,large,u):
         # A single completed bright pulse against a stable opposite lamp.
         if u is None or u.sent or u.strong or u.side>1 or not u.wide or u.end is None: return
@@ -729,6 +751,132 @@ def release(f,u):
         u.wait = None
         if .22<=u.end-u.t<=.55 and (f.d>=15 or isolated(*u.views,u.side,u.x,u.y,f.d,True)):
             return u.side,'first'
+class Adjacent:
+    """Repeated light next to a continuously lit red housing, in native pixels.
+
+    Each side uses a fixed 32 x 32 crop. Update red occupancy once per
+    observed frame. Buffer entries are (Frame, (left, right)). Each side
+    stores exterior amber and hot counts, total amber and hot counts,
+    amber strength, and an exterior centroid in Lamp coordinates.
+    A missing side measurement is unknown, including during the trough.
+    """
+    def __init__(self):
+        self.red = np.zeros((2,32,32),'f')
+        self.buf = []
+        self.phase = [None,None]
+        self.period = [.70,.70]
+        self.until = -np.inf
+    def measure(self,f,s):
+        x0 = 8+48*s
+        flags = f.mask[8:40,x0:x0+32]
+        if f.pk[s]<180: return
+        steady = self.red[s]>=.55
+        if N(steady)<3: return
+        amber = (flags&_CORE)!=0
+        hot = (flags&_HOT)!=0
+        outside = ~steady
+        n,h = N(amber&outside),N(hot&outside)
+        cx = cy = 0
+        if max(n,h)>=2:
+            j,i = np.nonzero((hot if h>n else amber)&outside)
+            cx,cy = round(float(i.mean())),round(float(j.mean()))
+            if not steady[max(0,cy-5):cy+6,max(0,cx-6):cx+7].any(): return
+            cx,cy = cx+x0+12,cy+12
+        return n,h,N(amber),N(hot),int(f.amber(s).max()),cx,cy
+    def step(self,f,event,mute):
+        if event and event[1]!='faint': self.until = f.t+1.7
+        b = self.buf
+        regions = f.mask[8:40].reshape(32,2,48)[:,:,8:40].transpose(1,0,2)
+        self.red += .12*(((regions&_RED)!=0)-self.red)
+        z = (self.measure(f,0),self.measure(f,1))
+        b.append((f,z))
+        if len(b)>26: b.pop(0)
+        for s,v in enumerate(z):
+            if not v or max(v[:2])<3 or not v[5]: continue
+            phase = self.phase[s]
+            if phase is None or f.t-phase>.47:
+                if phase is not None and .51<=f.t-phase<=.99: self.period[s] = f.t-phase
+                self.phase[s] = f.t
+            if f.t<=max(self.until,mute) or f.d<10 or len(b)<10: continue
+            if self.match(b,s):
+                self.until = f.t+1.7
+                return s,'confirmed'
+    def match(self,b,s):
+        f = b[-1][0]
+        now = b[-4:]
+        def on(v):
+            return (len(v)==4 and v[-1][0].t-v[0][0].t<=.18 and
+                    all(z[s] and z[s][5] and a.pk[s]>=225 for a,z in v))
+        if not on(now): return
+        # Match actual times, carrying a tentative period across dropped pictures.
+        order = [(abs(f.t-a.t-self.period[s]),i) for i,(a,z) in enumerate(b)
+                 if .54<=f.t-a.t<=.88 and i>=3]
+        for _,i in sorted(order):
+            prev = b[i-3:i+1]
+            if not on(prev): continue
+            mid = .5*(prev[-1][0].t+now[0][0].t)
+            off = [(a,z) for a,z in b if abs(a.t-mid)<=.12 and z[s]]
+            if len(off)<2 or off[-1][0].t-off[0][0].t<.045: continue
+            pts = [z[s] for a,z in prev+now]
+            x,y = zip(*[(p[5],p[6]) for p in pts])
+            if max(x)-min(x)>7 or max(y)-min(y)>5: continue
+            X,Y = round(sum(x)/8),round(sum(y)/8)
+            if not 11<=(X-59.5)*(2*s-1)<=34 or not 16<=Y<=41: continue
+            # Do not interpret an unmeasurable opposite lamp as zero.
+            if not all(z[1-s] for a,z in prev+off+now): continue
+            def level(g,j,k=s): return sum(z[k][j] for a,z in g)/len(g)
+            def gain(j): return min(level(prev,j),level(now,j))-level(off,j)
+            # Leave dark troughs to CoreRepeat. Even a clipped core must
+            # gain amber area in both ON plateaus.
+            if level(off,4)<32 or gain(2)<max(2,.5*level(off,2)): continue
+            color = gain(0)>=max(1.75,.5*level(off,0)) and gain(4)>=12
+            bright = gain(1)>=max(2.5,.5*level(off,1)) and gain(3)>=max(3,.5*level(off,3))
+            # A single flash edge straddling the presumed trough is
+            # ambiguous. Require both plateaus above every measured low.
+            def distinct(j):
+                return min(level(prev,j),level(now,j))>max(z[s][j] for a,z in off)
+            color = color and distinct(0)
+            bright = bright and distinct(1)
+            if not (color or bright) or min(level(now,4),level(prev,4))<48: continue
+            # Veto both the application and the release of paired brakes.
+            if max(abs(level(g,3,1-s)-level(off,3,1-s)) for g in (prev,now))>1.5: continue
+            if max(abs(level(g,2,1-s)-level(off,2,1-s)) for g in (prev,now))>1.5: continue
+            # The side peak used for the colour test must belong to the
+            # same lamp. Otherwise it can come from a second light source.
+            def local(g):
+                return sum(int(a.patch(s,Y,X).max()) for a,z in g)/len(g)
+            if any(local(g)<.9*level(g,4) for g in (prev,off,now)): continue
+            # Verify that the change is locally supported at the same housing.
+            def lamp(g):
+                return sum(N(a.l[Y-5:Y+6,X-7:X+8]>=180) for a,z in g)/len(g)
+            if not bright and min(lamp(now),lamp(prev))-lamp(off)<3: continue
+            # When a single exposure gain explains the rise, do not count
+            # pixels crossing 230 as new light. Compare after compensating
+            # the scalar exposure only. All measurements are native.
+            def exposure(g):
+                return sum(a.p[6:42:2,12:84:2,0].mean() for a,z in g)/len(g)
+            baseline = max(12.,exposure(off))
+            def independent(g):
+                scale = min(1.25,max(1.,exposure(g)/baseline))
+                if color and level(g,4)>=level(off,4)*scale+8: return True
+                def tops(group):
+                    def energy(a):
+                        y = a.p[Y-9:Y+2,X-19:X-4,0].ravel()
+                        return np.partition(y,-10)[-10:].mean()
+                    return sum(energy(a) for a,z in group)/len(group)
+                return bright and tops(g)>=scale*tops(off)+16
+            if not independent(prev) or not independent(now): continue
+            c = int(np.median([a.car()[0] for a,z in prev+now]))
+            if not 11<=(X+.5-c)*(2*s-1)<=33: continue
+            def stop(g):
+                return sum(N(a.p[:max(6,Y-8),c-22:c-2,2]>=170) for a,z in g)/len(g)
+            if max(abs(stop(g)-stop(off)) for g in (prev,now))>6: continue
+            if any(screen([a for a,z in g],s,None,False,False,point_xy=(X,Y)) for g in (prev,now)): continue
+            if f.d<15 and not all(isolated([a for a,z in g],[a for a,z in off],s,X,Y,f.d) for g in (prev,now)): continue
+            self.period[s] = f.t-prev[-1][0].t
+            self.phase[s] = f.t
+            return True
+
 class CarDetector:
     def __init__(self,profile='car',audit=None):
         if profile not in ('car','large'): raise ValueError(profile)
@@ -736,9 +884,11 @@ class CarDetector:
         self.reset()
     def reset(self):
         self.h,self.head,self.last,self.mute = [],[],None,-np.inf
+        self.adj = Adjacent()
         self.lock,self.rhythm = LockIn(),Rhythm()
         self.repeat,self.history = CoreRepeat(),[]
     def step(self,t,P,Lamp,d,others=None):
+        if P is None: return
         prev = self.last
         e = self.primary(t,P,Lamp,d); f = self.h[-1]
         if len(self.h)==1: prev = None
@@ -761,12 +911,22 @@ class CarDetector:
                         break
         elif not event: event = release(f,self.last)
         rescue = self.repeat.step(f,self.h,self.large,self.mute,event,self.last)
-        return self.lock.step(f,self.last,self.mute,event or rescue)
+        event = self.lock.step(f,self.last,self.mute,event or rescue)
+        extra = self.adj.step(f,event,self.mute)
+        return event or extra
     def primary(self,t,P,Lamp,d):
         t,h = float(t),self.h
-        if h and not 0<t-h[-1].t<=.13:
+        if h and not 0<t-h[-1].t<=.30+1e-9:
             self.reset()
             h = self.h
+        if h and t-h[-1].t>.13:
+            # Do not span a hole with an assumed continuous ON or OFF plateau.
+            # Keep last pulse, lock-in timestamps, red mask and phase.
+            self.h = h = []
+            self.head = []
+            self.rhythm.raw.clear()
+            self.rhythm.avg.clear()
+            for buf in self.repeat.bufs: buf.clear()
         if len(h)==7: h.pop(0)
         h.append(Frame(t,P,Lamp,d,False))
         if self.head is not None:
@@ -775,6 +935,9 @@ class CarDetector:
         if len(h)<5: return
         if len(h)<7: h = h[:2]+h[1:]
         f,prev = h[3],self.last
+        # After a gap retain a pulse only through its pairing interval.
+        if prev and self.head and prev.t<self.head[0].t and f.t-prev.t>1.05:
+            self.last = prev = None
         if prev is not None:
             closing = prev.end is None; prev.update(f)
             if (closing and prev.end and prev.strong and prev.side<2 and not prev.sent and self.head and clipped(self.head,prev)):
