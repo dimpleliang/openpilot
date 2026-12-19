@@ -14,9 +14,15 @@ lamp's rise; 154 confirmed episodes instead of 137 on the same recordings, the s
 Scooters since then: the lamp may sit up to 20 px from where it was at the last flash and be on for up to 65 % of the
 period (was 15 px and 62.5 %): 10 of 11 instead of 8, still 0 of 16.
 The 'large' geometry (lamps higher and wider) found one missed bus but added false events: callers use 'car' for now.
+Revision 12 (cars and lorries): a second look at every arrow before it is shown (the lamp must sit at the height of the
+vehicle's own rear lamps and inside its body; a rise that looks like braking waits until the lamp goes off again), and a
+slower "rhythm" test that finds dim, glaring or distant signals over two or three flashes. Checked on a larger set: every
+followed vehicle of the same day's 334 minutes including the lead in my own lane (615 vehicle-minutes), 1,190 labelled
+events. Shown arrows that were real / not real: 286 / 45 before, 317 / 11 now; on the half of the labels that was kept
+away from tuning 98 / 20 before, 110 / 10 now. 16 real signals shown before are no longer shown, 40 new ones are.
+"faint" events are returned for the log only and are not displayed.
 """
 import numpy as np
-
 def route(radar_class, width_m, ground_speed):
     if radar_class==2: return 'car'
     if radar_class==3: return 'large'
@@ -26,38 +32,32 @@ def route(radar_class, width_m, ground_speed):
     if radar_class in (1,5) and width_m is not None and 0<width_m<=1 and 2<=v<np.inf:
         return 'scooter'
 
-D0,D1 = np.arange(26,40),np.arange(34,46)
-W0,W1 = 1/(1+.012*(D0-31)**2),1/(1+.012*(D1-40)**2)
-PR = 1+.0005*(np.arange(41)-20)**2
-N,windows = np.count_nonzero,np.lib.stride_tricks.sliding_window_view
-def body(p,large):
+D0,D1 = np.arange(26,40),np.arange(34,46); W0,W1 = 1/(1+.012*(D0-31)**2),1/(1+.012*(D1-40)**2)
+PR = 1+.0005*(np.arange(41)-20)**2; N,windows = np.count_nonzero,np.lib.stride_tricks.sliding_window_view
+def body(p,large,far=False):
     D,W,lo,hi = (D1,W1,52,84) if large else (D0,W0,39,55)
     a = p[3:45:3].astype(np.int16).transpose(0,2,1).copy(); w = windows(a,56,axis=2)
     e = abs(w[...,:28:2]-w[...,55:27:-2]).clip(0,50).sum((0,1,3)); c = int((PR*e).argmin())+28
     def red(x):
-        v = (p if large else p[8:46])[:,x:x+48,2]; i,j = divmod(int(v.argmax()),48)
-        return i,j+x,int(v[i,j])
+        v = (p if large else p[8:46])[:,x:x+48,2]; i,j = divmod(int(v.argmax()),48); return i,j+x,int(v[i,j])
     (y,x,u),(z,q,v) = red(0),red(48)
-    if min(u,v)>=195 and abs(y-z)<=3 and lo<=q-x<=hi: c = (x+q+1)//2
+    if min(u,v)>=(160 if far else 200) and abs(y-z)<=3 and lo<=q-x<=hi: c = (x+q+1)//2
     g = abs(a[...,4:]-a[...,:-4]).clip(0,50).sum((0,1))
     def edge(sign):
-        i = c-2+sign*D; s = W*g[i.clip(0,91)]*((i>=0)&(i<92))
-        return int(D[s.argmax()]) if s.max() else (40 if large else 30)
+        i = c-2+sign*D; s = W*g[i.clip(0,91)]*((i>=0)&(i<92)); return int(D[s.argmax()]) if s.max() else (40 if large else 30)
     return c+12,edge(-1),edge(1),float(e.min())/588
 def score(p):
-    y,u,v = p.transpose(2,0,1).astype(np.int16); b,r = 128-u,v-128
-    s = np.minimum(y+2*b+r-128,4*(b+r)-80)
+    y,u,v = p.transpose(2,0,1).astype(np.int16); b,r = 128-u,v-128; s = np.minimum(y+2*b+r-128,4*(b+r)-80)
     return np.pad(np.minimum(s,2*y-96).clip(0,255).astype('u1'),((4,4),(12,12)))
 class Frame:
     __slots__ = ('large','top','t','p','d','l','z','pk','geom','am','count')
     def __init__(self,t,p,l,d,large):
-        self.top,bottom = (4,52) if large else (10,50)
-        self.t,self.p,self.d,self.large = t,p.copy(),d,large
+        self.top,bottom = (4,52) if large else (10,50); self.t,self.p,self.d,self.large = t,p.copy(),d,large
         self.l = score(p) if l is None else l.copy()
         self.z = self.l[self.top:bottom,12:60],self.l[self.top:bottom,60:108]; self.pk = tuple(int(z.max()) for z in self.z)
         self.geom,self.am,self.count = None,[None,None],[None,None]
     def car(self):
-        if self.geom is None: self.geom = body(self.p,self.large)
+        if self.geom is None: self.geom = body(self.p,self.large,self.d>=55 and not self.large)
         return self.geom
     def peak(self,y,x,w=8): return int(self.l[max(0,y-5):y+6,max(0,x-w):x+w+1].max())
     def amber(self,s):
@@ -68,10 +68,8 @@ class Frame:
             self.am[s] = np.where(ok,np.minimum(b,2*b-r),0).astype(np.uint8)
         return self.am[s]
     def patch(self,s,y,x,w=8,h=5):
-        j,i = y-self.top,x-12-48*s
-        return self.amber(s)[max(0,j-h):j+h+1,max(0,i-w):max(0,i+w+1)]
-    def area(self,s,y,x):
-        a = self.patch(s,y,x,11,7); return (N(a>=15)+N(a>=21))*.5
+        j,i = y-self.top,x-12-48*s; return self.amber(s)[max(0,j-h):j+h+1,max(0,i-w):i+w+1]
+    def area(self,s,y,x): a = self.patch(s,y,x,11,7); return (N(a>=15)+N(a>=21))*.5
     def broad(self,s):
         if self.count[s] is None: self.count[s] = .5*(N(self.amber(s)>=15)+N(self.amber(s)>=21))
         return self.count[s]
@@ -79,8 +77,7 @@ def tails(f,y,c):
     p = f.p[max(0,y-14):y+7].astype(np.int16); r = p[:,:,2]-128-(128-p[:,:,1]).clip(0)//2
     def peak(a): return windows(a.max(1),5).max(1)
     a,b,d,e = (56,34,10,32) if f.large else (44,26,2,20)
-    z = np.minimum(peak(r[:,max(0,c-a):c-b]),peak(r[:,c+d:c+e]))
-    pair = int(z.max())
+    z = np.minimum(peak(r[:,max(0,c-a):c-b]),peak(r[:,c+d:c+e])); pair = int(z.max())
     return pair,min(pair,pair-int(np.median(r[:,c-22:c-2]))-4),max(0,y-14)+6+int(z.argmax())
 def central(f,y):
     red = f.p[max(24,y+1):,:,2]>=180
@@ -89,66 +86,63 @@ def central(f,y):
 def energy(f,y,x,w=0):
     p = f.p[max(0,y-10-w):y+3+w,max(0,x-21-w):max(0,x-2+w)]
     if p.size<12: return 0,0,0
-    Y,U,V = p.astype(np.int16).transpose(2,0,1); b,r = 128-U,V-128
-    a = np.minimum(np.minimum(b,2*b-r),np.minimum(2*r,Y-85)).clip(0)
+    Y,U,V = p.astype(np.int16).transpose(2,0,1); b,r = 128-U,V-128; a = np.minimum(np.minimum(b,2*b-r),np.minimum(2*r,Y-85)).clip(0)
     return np.partition(a.ravel(),-4)[-4:].sum()/4,int((a-15).clip(0).sum()),int(Y.max())
 def bright(h,s,y,x,c,dx,dX,t):
-    if abs(dx-dX)>5 or central(h[3],y) or y>45: return False
-    on,j = h[3:],2*c-1-x; pair = min(tails(f,y,f.car()[0])[1] for f in (h[3],h[5]))
-    if pair<.52*t or t<18 and dx>26: return False
-    pk = sorted(f.peak(y,x) for f in on)[1]
-    base,e,Y = map(max,zip(*(energy(f,y,x,3) for f in h[:2])))
+    if abs(dx-dX)>(5 if t<28 else 8) or central(h[3],y) or y>45: return False
+    on,j = h[3:],2*c-1-x; pair = sorted(tails(f,y,f.car()[0])[1] for f in on)[1]
+    if pair<.48*t or t<18 and dx>27: return False
+    pk = sorted(f.peak(y,x) for f in on)[1]; base,e,Y = map(max,zip(*(energy(f,y,x,3) for f in h[:2])))
     q,a,z = (sorted(v)[1] for v in zip(*(energy(f,y,x) for f in on)))
     mirror = [energy(f,y,j,3) for f in on]; b,o,v = (sorted(v)[-2] for v in zip(*mirror))
-    if v>max(165,max(energy(f,y,j,2)[2] for f in h[:2])+35): return False
+    if v>max(165,max(energy(f,y,j,2)[2] for f in h[:2])+32): return False
     rise = pk-max(f.peak(y,x,14) for f in h[:2]); opp = sorted(f.peak(y,j,14) for f in on)[-2]
     if min(pair,t)<14 and (a<160 or opp>=90 or q<34): return False
-    if q<32 and min(t,pair)<25 or max(mirror)[0]>max(.70*q,32) and (a<320 or dx>25 and a<500): return False
+    if q<30 and min(t,pair)<25 or max(mirror)[0]>max(.70*q,32) and (a<320 or dx>25 and a<500): return False
+    if h[3].d>=50 and min(t,pair)>=40 and q>=max(19,base+9) and rise>=80 and pk-opp>=60: return True
+    if dx>27 and t<32 and h[3].d<50: return False
     if min(t,pair)>=22 and pk>=200 and rise>=70 and q>=max(base+12,38) and pk-opp>=60: return True
     if max(f.broad(1-s) for f in on)>20 and a<900 or q<base+12 and e>350: return False
-    if q<34 and dx>=28 or dx<18 and opp>=210 and a<850 or opp>205 and b>.65*q and a<310: return False
-    return (q>=max(21,base+6) and rise>=30 and pk>=max(120,opp+52) and a>=1.7*o
-            and (a>65 or pk>=185 or h[3].d>=50) and (y>=20 or z>=Y-10)
-            or dx>=17 and q>=max(40,base+8) and a>max(135,1.6*e,2*o)
-            and (z>=Y+22 or a-e>=245) and max(f.broad(1-s) for f in on)<=14)
+    if rise<75 and h[-1].peak(y,x)<pk-45 and (a<150 or dx>27 and pk>215): return False
+    if q<34 and dx>=28 or dx<18 and opp>=210 and a<960 or opp>205 and b>.65*q and a<310: return False
+    return (q>=max(25,base+6) and rise>=30 and pk>=max(117,opp+48) and a>=1.7*o and (a>65 or pk>=185 or h[3].d>=50) and (y>=20 or z>=Y-10)
+            or dx>=15 and q>=max(40,base+8) and a>max(120,1.6*e,2*o) and (z>=Y+22 or a-e>=245) and max(f.broad(1-s) for f in on)<=14)
 class Pulse:
     def __init__(self,f,s,y,x,dx,lo,hi,wide,strong):
-        self.t,self.side,self.y,self.x,self.dx = f.t,s,y,x,dx
-        self.wide,self.strong,self.sent,self.extra = wide,strong,False,False
-        self.rise,self.thr = hi-lo,lo+.43*(hi-lo); self.dy = self.off = self.end = None
+        self.t,self.side,self.y,self.x,self.dx = f.t,s,y,x,dx; self.wide,self.strong,self.sent,self.extra = wide,strong,False,False
+        self.glare = self.compact = False; self.rise,self.thr = hi-lo,lo+.43*(hi-lo); self.dy = self.off = self.end = None
         _,level,ref = tails(f,y,f.car()[0])
         if level>=18: self.dy = y-ref
     def update(self,f):
         if self.end is not None: return
         v = f.area(int(self.x>=60),self.y,self.x) if self.wide else f.peak(self.y,self.x,11)
-        if v>=self.thr: self.off = None
+        if v>=self.thr+(1 if self.off is not None else -1): self.off = None
         elif self.off is None: self.off = f.t
         elif f.t-self.off>=.04: self.end = self.off
     def repeats(self,p):
         if p is None or p.side!=self.side or p.end is None: return False
-        dt = self.t-p.t
-        reg = self.dy is not None and p.dy is not None and abs(self.dy-p.dy)<=8
+        dt = self.t-p.t; reg = self.dy is not None and p.dy is not None and abs(self.dy-p.dy)<=8
         return (.47<=dt<=1.05 and max(.14,.20*dt)<=p.end-p.t<=.77*dt
-                and (reg or abs(self.y-p.y)<=(11 if self.wide and p.wide else 8))
-                and abs(self.dx-p.dx)<=8 and abs(self.x-p.x)<=16)
+                and (reg and abs(self.y-p.y)<=12 or abs(self.y-p.y)<=(11 if self.wide and p.wide else 8))
+                and abs(self.dx-p.dx)<=(9 if self.wide and p.strong and abs(self.x-p.x)<=5 else 8) and abs(self.x-p.x)<=16)
 def rear(h,s,y,x,wide):
     a,b,_,f,g,k = h[:6]; (c,l,r,e),(C,L,R,E) = f.car(),k.car()
     if wide:
-        ii = np.nonzero(k.patch(s,y,x,10,7)>=18)[1]
-        if not ii.size: return
+        if not (ii:=np.nonzero(k.patch(s,y,x,10,7)>=18)[1]).size: return
         X = max(x-10,12+48*s)+float(ii.mean())
-    else: X = x-10+int(k.l[max(0,y-5):y+6,x-10:x+11].argmax())%21
-    if wide and f.area(s,y,x)>=15:
+    else: X = x-10+int(k.l[max(0,y-5):y+6,x-10:x+11].clip(0,253).argmax())%21
+    if wide and f.area(s,y,x)>=10:
         ca,cb = a.car()[0],b.car()[0]
-        if (abs(ca-cb)<=5 and max(a.car()[3],b.car()[3])<=13
-                and min(tails(a,y,ca)[0],tails(b,y,cb)[0])>=24):
+        if abs(ca-cb)>8 and tails(a,y,ca)[1]>=70 and tails(b,y,ca)[1]>=70: cb = ca
+        small = f.area(s,y,x)<15 and a.p[::3,::3,0].mean()<60 and not f.large
+        if (abs(ca-cb)<=8 and (not small or abs(c-C)>3 and abs(ca+cb-2*c)<=12) and max(a.car()[3],b.car()[3])<=13 and min(tails(a,y,ca)[0],tails(b,y,cb)[0])>=24):
             c = C = (ca+cb+1)//2; (l,r,e),(L,R,E) = a.car()[1:],b.car()[1:]
-    dx,dX = (x-c+.5)*(2*s-1),(X-C+.5)*(2*s-1)
-    near,far,margin = (18,43,2) if f.large else (11,32,1)
+    dx,dX = (x-c+.5)*(2*s-1),(X-C+.5)*(2*s-1); near,far,margin = (18,43,2) if f.large else (11,32,1)
     if not wide and f.d>=45 and dx<=30: margin = 3
+    if wide and max(e,E)<=7 and f.pk[s]>=245 and abs(dx-dX)<=2 and a.p[::3,::3,0].mean()<60: margin = 2
     if abs(dx-dX)>10 or not near<=dx<=min(far,(r if s else l)+margin): return
     if not near<=dX<=min(far,(R if s else L)+margin): return
-    e = max(e,E); t = max([0]+[tails(u,y,u.car()[0])[1] for u in (a,b) if abs(u.car()[0]-c)<=10])
+    e = max(e,E); t = max([0]+[tails(u,y,u.car()[0])[1] for u in (a,b) if abs(u.car()[0]-c)<=11])
     if t<18 and not (e<=10 and t>=9 or f.d>=65 and e<=8 and t>=4): return
     if e>18 or e>14 and t<36 or dx>28 and t<16 and f.d<65: return
     if central(a,y) and central(b,y): return
@@ -156,109 +150,311 @@ def rear(h,s,y,x,wide):
     if (min(a1,a2)<9 if f.d<65 else max(a1,a2)<4) or max(a1,a2)*2<t: return
     return c,dx,dX,t
 def validate(h,s,y,x,lo,hi,wide):
-    a,b,_,f,g,k = h[:6]
-    v = [int(u.patch(s,y,x).max()) for u in h[3:]]; q,z = sorted(v)[-2:]
-    if v[0]<12 or q<18: return
+    a,b,_,f,g,k = h[:6]; v = [int(u.patch(s,y,x).max()) for u in h[3:]]; q,z = sorted(v)[-2:]
+    if v[0]<14 or q<19 or f.large and wide and hi-lo<9 and v[0]<40: return
     off = max(int(u.patch(s,y,x,11,7).max()) for u in (a,b))
     if z<max(24,off+10) or q<off+5:
         clipped = min(a.peak(y,x,12),b.peak(y,x,12))>=252
-        if not (wide and (lo<=5 or clipped) and hi-lo>=16 and q>=42): return
+        steady = clipped and min(v)>=55 and q>=65 and (f.large or lo<=4 and max(v.broad(1-s) for v in h[3:])<=10)
+        steady = steady and min(v.area(s,y,x) for v in h[3:])>=lo+(7 if f.large else 4)
+        if not (wide and (steady or (lo<=5 or clipped) and hi-lo>=13 and q>=42)): return
     if not (geom:=rear(h,s,y,x,wide)): return
     c,dx,dX,t = geom; p = a.p[::3,::3]
-    if p[:,:,0].mean()<55 and p[:,:,1].mean()<120:
-        if not (wide and hi-lo>=20 and t>=50 and q>=48 and dx>=16): return
+    if p[:,:,0].mean()<55 and p[:,:,1].mean()<120 and not (wide and hi-lo>=20 and t>=50 and q>=48 and dx>=16): return
     Y,U,V = a.p[5:46,max(0,c-42):c+18].astype(np.int16).transpose(2,0,1); B,R = 128-U,V-128
     paint = (B>=20)&(R>=5)&(R<=1.5*B)&(Y>=65)
-    if (yellow:=N(paint)>=80):
-        if dx>26 and N((B>18)&(R>17)&(R<58))>65: return
+    if (yellow:=N(paint)>=75):
+        if not wide and hi-lo<48: return
+        if (dx>26 or wide and dx>24) and N((B>18)&(R>17)&(R<58))>65: return
         ref = np.minimum(B,2*B-R)[paint]; j = -(len(ref)//10); level = int(np.partition(ref,j)[j])
         if q<max(level+8,off+5) or z<max(level+12,off+10): return
         if max(u.p[max(0,y-9):y+2,max(0,x-19):x-4,0].max() for u in (f,g,k))<180: return
     near,far = (22,39) if f.large else (12,27)
-    strong = (not wide and not yellow and t>=16 and min(hi,k.peak(y,x))-lo>=70
-              and q>=33 and near<=dx<=far and dX<=far and hi>=145 and h[-1].peak(y,x,10)>=lo+45
+    strong = (not wide and not yellow and t>=16 and min(hi,k.peak(y,x))-lo>=70 and q>=33 and near<=dx<=far and dX<=far and hi>=145 and h[-1].peak(y,x,10)>=lo+45
               and max(u.l[max(0,y-13):y+14,x-12:x+13].max() for u in (a,b))<hi-40)
     if strong: strong = tails(k,y,k.car()[0])[1]>=16 and not central(f,y) and (dx>=16 or q>=55)
     if f.large and (dx<30 or y>24 or t<25 or q<45): return
     u = Pulse(f,s,y,x,dx,lo,hi,wide,strong)
-    u.extra = (not yellow or hi-lo>=78 and q>=45) and bright(h,s,y,x,c,dx,dX,t)
-    if f.large and t<38: u.strong = u.extra = False
+    # Measure the surroundings before the rise. Clipped peaks carry little contrast.
+    dark = wide and (p[:,:,0].mean()<60 or np.median(a.p[max(0,y-18):y+11,max(0,x-30):x+6,0])<55)
+    sat = wide and min(v.peak(y,x,12) for v in (a,b))>=252
+    u.glare = (dark and y<=43 and t>=60 and q>=55 and f.pk[s]>=230 and (hi-lo>=19 or max(v.broad(1-s) for v in h[3:])<=20))
+    u.compact = u.glare or sat and t>=60 and q>=55 and abs(a.car()[0]-b.car()[0])<=6
+    surge = (wide and p[:,:,0].mean()<75 and t>=65 and q>=50 and hi-lo>=16 and h[-1].area(s,y,x)>lo+70
+             and min(v.area(s,y,x) for v in (g,k))>=lo+45 and max(f.broad(1-s) for f in h[3:])<30)
+    u.extra = surge or (not yellow or hi-lo>=78 and q>=45) and bright(h,s,y,x,c,dx,dX,t)
+    if f.large and t<38 or wide and hi-lo<12 and abs(a.car()[0]-b.car()[0])>20: u.strong = u.extra = False
     return u
-def burst(h,s):
+def burst(h,s,m=None):
     a,b,_,f,g,k = h[:6]
-    if f.pk[s]<130 or N(f.z[s]>=112)<7: return
-    n = f.broad(s)
-    if n<5.5 or n<max(a.broad(s),b.broad(s))+4: return
+    if m is not None: m.update(peak=f.pk[s]-125, normal_peak=f.pk[s]-135, pixels=N(f.z[s]>=112)-7)
+    if f.pk[s]<125 or N(f.z[s]>=112)<7: return
+    n = f.broad(s); growth = n-max(a.broad(s),b.broad(s))
+    if m is not None: m.update(area=n-6, normal_area=n-7, ceiling=125-n, growth=growth-2)
+    if n<6 or growth<2: return
     yy,xx = np.nonzero(f.amber(s)>=18)
     if not yy.size: return
-    y,x = int(yy.mean()+.5)+f.top,int(xx.mean()+.5)+12+48*s
-    hi = f.area(s,y,x); lo = max(a.area(s,y,x),b.area(s,y,x))
-    if not max(.60*n,5.5,lo+4.5,1.55*lo)<=hi<=200 or min(g.area(s,y,x),k.area(s,y,x))<lo+4: return
-    return validate(h,s,y,x,lo,hi,True)
-def spot(h,s):
+    y,x = int(yy.mean()+.5)+f.top,int(xx.mean()+.5)+12+48*s; hi = f.area(s,y,x); lo = max(a.area(s,y,x),b.area(s,y,x))
+    margin = hi-max(.57*n,10,lo+8,1.45*lo); hold = min(g.area(s,y,x),k.area(s,y,x))-lo
+    if m is not None: m.update(local=hi-.57*n, rise=hi-lo-8, hold=hold-3, margin=margin+3)
+    if hi>200 or hold<3: return
+    late = h[-1].area(s,y,x)-lo
+    if m is not None: m.update(fourth=late-6, glare_fourth=late-3, immediate=margin-2, far_hold=hold-6)
+    normal = f.pk[s]>=135 and n<=125 and n>=7 and margin>=-3 and (margin>=2 or late>=6)
+    far = f.d>=65 and lo<=2 and hi>=8 and hi>=.75*n and hold>=6 and h[2].area(s,y,x)>=lo+3
+    if n>125:
+        low,high = sorted(u.peak(y,x,12) for u in (a,b))
+        if high<245 or low<245 and h[2].area(s,y,x)<.5*hi: return
+    if not (normal or far or f.pk[s]>=230 and hi>=.55*n and hi-lo>=3 and late>=3): return
+    if hi-lo<14 and lo>6 and growth<8: return
+    u = validate(h,s,y,x,lo,hi,True)
+    if u and (normal or far or u.glare and (u.extra or hi-lo>=4)): return u
+def spot(h,s,m=None):
     a,b,_,f,g,k = h[:6]; hi = f.pk[s]
+    if m is not None: m.update(peak=min(hi,g.pk[s],k.pk[s])-88)
     if min(hi,g.pk[s],k.pk[s])<88: return
-    y,x = divmod(int(f.z[s].argmax()),48); y,x = y+f.top,x+12+48*s
+    y,x = divmod(int(f.z[s].clip(0,253).argmax()),48); y,x = y+f.top,x+12+48*s
     lo = max(42,a.peak(y,x,12),b.peak(y,x,12))
-    if hi-lo<29 or min(g.peak(y,x),k.peak(y,x))<lo+23: return
-    cut = lo+.6*(hi-lo); area = N(f.z[s]>=cut)
-    if area>90 or 2*N(f.l[y-4:y+5,x-7:x+8]>=cut)<area: return
+    if m is not None:
+        m.update(rise=hi-lo-32, hold=min(g.peak(y,x),k.peak(y,x))-lo-23, immediate=hi-lo-38)
+        if len(h)==7: m.update(fourth=h[-1].peak(y,x)-lo-34)
+    if hi-lo<32 or min(g.peak(y,x),k.peak(y,x))<lo+23: return
+    if hi-lo<38 and (len(h)<7 or h[-1].peak(y,x)<lo+34): return
+    cut = lo+.6*(hi-lo); area = N(f.z[s]>=cut); local = 2*N(f.l[y-4:y+5,x-7:x+8]>=cut)-area
+    if m is not None: m.update(ceiling=90-area,local=local)
+    if area>90 or local<0: return
     return validate(h,s,y,x,lo,hi,False)
-def candidate(h,s):
-    return u if (u:=burst(h,s)) and u.rise>=20 else spot(h,s) or u
+def halo(h,s,m=None):
+    # Find a concentrated high-chroma core inside a broad, persistent halo.
+    a,b,_,f,g,k,d = h
+    if m is not None: m.update(off=min(a.pk[s],b.pk[s])-245,area=f.broad(s)-65)
+    if f.large or min(a.pk[s],b.pk[s])<245 or f.broad(s)<65 or a.p[::3,::3,0].mean()>=60: return
+    yy,xx = np.nonzero(k.amber(s)>=50)
+    if len(yy)<10 or max(N(v.amber(1-s)>=50) for v in h[3:])>4: return
+    y,x = int(yy.mean()+.5)+f.top,int(xx.mean()+.5)+12+48*s
+    lo = max(v.area(s,y,x) for v in (a,b)); hi = f.area(s,y,x); hold = min(v.area(s,y,x) for v in (g,k,d))-lo
+    if m is not None: m.update(core=len(yy)-10,base=12-lo,rise=hi-lo-10,hold=hold-13)
+    if lo>12 or hi-lo<10 or hold<13: return
+    if max(N(v.patch(s,y,x,11,7)>=50) for v in (a,b))>4: return
+    if not (geom:=rear(h,s,y,x,True)) or geom[3]<65 or central(f,y): return
+    u = Pulse(f,s,y,x,geom[1],lo,hi,True,False); u.glare = True; return u
+def candidate(h,s,audit=None,quick=False):
+    for fn in ((spot,) if quick else (spot,burst,halo)):
+        if audit is None: u = fn(h,s)
+        else:
+            margins = {}; u = fn(h,s,margins)
+            audit(h[3].t,s,h[3].large,'quick' if quick else fn.__name__,u is not None,margins)
+        if u: return u
+def crowded(h,u):
+    # Two off-state red clusters flanking the flash can belong to different vehicles.
+    def mass(f,x):
+        return N(f.p[max(0,u.y-13):u.y+5,max(0,x):max(0,x+12),2]>=190)
+    return min(mass(f,i) for f in h[:2] for i in (u.x-28,u.x-7))>=9
 def veto(h,u):
-    s,y,x = u.side,u.y,u.x; c = int(x+.5-(2*s-1)*u.dx)
-    near,far = (16,46) if h[0].large else (10,34)
+    s,y,x = u.side,u.y,u.x; c = int(x+.5-(2*s-1)*u.dx); near,far = (16,46) if h[0].large else (10,34)
     cols = slice(max(0,c-far),c-near) if s else slice(c+near,c+far)
-    if u.wide and u.rise>=24 and h[0].p[::3,::3,0].mean()<65:
+    if u.wide and u.rise>=17 and h[0].p[::3,::3,0].mean()<65:
         def core(f,i): return N(f.p[max(0,y-13):y+6,max(0,i-23):i,0]>=230)
         j = 2*c-1-x
         if min(tails(f,y,c)[0] for f in h[:2])>=55 and min(core(f,x) for f in h[3:6])>=20:
-            return max(core(f,j) for f in h[3:])>=5 or max(f.area(1-s,y,j) for f in h[3:])>=.6*u.rise
-    if u.strong and any(f.l[max(0,y-10):y+11,cols].max()>=165 for f in h[3:]): u.strong = False
+            base = max(f.area(1-s,y,j) for f in h[:2])
+            return max(core(f,j) for f in h[3:])>=5 or max(f.area(1-s,y,j) for f in h[3:])>=base+.52*u.rise
+    if u.strong and any(f.l[max(0,y-10):y+11,cols].max()>=170 for f in h[3:]): u.strong = False
     if not u.wide:
         j = 2*c-1-x
         def hue(f): return int(f.patch(1-s,y,j,11,7).max(initial=0))
         b = min(hue(h[0]),hue(h[1]))
-        if sum(hue(f)>=max(33,b+10) for f in h[3:])>=2: return True
+        if sum(hue(f)>=max(35,b+10) for f in h[3:])>=2: return True
     def red(f):
-        p = f.p[max(0,y-12):y+5,max(0,cols.start-12):cols.stop-12]
-        return N((p[:,:,2]>=180)&(p[:,:,0]>=95))
+        p = f.p[max(0,y-12):y+5,max(0,cols.start-12):cols.stop-12]; return N((p[:,:,2]>=180)&(p[:,:,0]>=95))
     def amber(f):
         o,row = 12+48*(1-s),y-f.top
         return N(f.amber(1-s)[max(0,row-8):row+9,max(0,cols.start-o):max(0,cols.stop-o)]>=18)
-    def pk(f): return int(f.l[max(0,y-5):y+6,cols].max())
+    def pk(f): return int(f.l[max(0,y-5):y+6,max(0,cols.start-2):cols.stop+2].max())
     for fn,n,r,k in ((red,10,.6,3),(amber,4,.5,2)):
-        b = max(fn(h[0]),fn(h[1]))
-        if sum(fn(f)>=b+max(n,b*r) for f in h[3:])>=k: return True
+        b = max(fn(h[0]),fn(h[1])); limit = b+max(n,b*r)
+        if fn==amber and b>=10 and not u.wide and max(hue(f) for f in h[3:])<33: limit += 2
+        if sum(fn(f)>=limit for f in h[3:])>=k: return True
     b = max(45,pk(h[0]),pk(h[1]))
     return sum(pk(f)>=b+max(32,45 if u.wide else .45*u.rise) for f in h[3:])>=2
 def clipped(head,p):
-    # Match two falling edges when the track begins mid-flash.
     if len(head)<3 or p.t-head[0].t>1 or not .20<=p.end-p.t<=.51: return False
     for i,f in enumerate(head):
-        if energy(f,p.y,p.x,3)[0]<32: break
+        if energy(f,p.y,p.x,3)[0]<34: break
         if energy(f,p.y,round(p.x-2*(2*p.side-1)*p.dx),3)[0]>30: return False
     else: return False
-    return (i>=2 and .21<=p.t-f.t<=.51 and .48<=p.end-f.t<=1.02
-            and all(energy(g,p.y,p.x,3)[0]<32 for g in head[i:] if g.t<p.t-.08))
+    return (i>=2 and .21<=p.t-f.t<=.51 and .48<=p.end-f.t<=1.02 and all(energy(g,p.y,p.x,3)[0]<34 for g in head[i:] if g.t<p.t-.08))
+def sweep(h,p):
+    s,f = p.side,h[3]
+    if len(h)<7 or f.pk[s]<115 or max(u.pk[s] for u in h[:2])>=75: return
+    widths,inner,outer = [],[],[]
+    for u in h[3:]:
+        y,x = np.nonzero(u.z[s]>=max(105,.62*u.pk[s]))
+        if not x.size or np.ptp(y)>6 or abs(y.mean()+u.top-p.y)>5: return
+        c = u.car()[0]; z = (x+12+48*s-c+.5)*(2*s-1)
+        inner.append(z.min()); outer.append(z.max()); widths.append(np.ptp(x))
+    if (np.ptp(inner)>3 or min(inner)<11 or max(outer)>32 or min(np.diff(widths))<0 or widths[-1]-widths[0]<5 or outer[-1]-outer[0]<5): return
+    if abs(outer[-1]-p.dx)>8 or abs(c+(2*s-1)*p.dx-p.x)>10: return
+    if min(tails(u,p.y,u.car()[0])[1] for u in h[4:])<12 or central(f,p.y): return
+    if min(u.patch(s,p.y,p.x).max(initial=0) for u in h[4:])<32: return
+    return Pulse(f,s,p.y,p.x,p.dx,42,f.pk[s],False,False)
 def retry(h,p):
     s,x,y = p.side,p.x,p.y
     if max(energy(f,y,x,9)[0] for f in h[:2])>14 or min(energy(f,y,x,9)[0] for f in h[3:])<25: return
-    hi = min(int(g.l[max(0,y-17):y+18,x-12:x+13].max()) for g in h[3:])
-    c = int(x+.5-(2*s-1)*p.dx)
+    hi = min(int(g.l[max(0,y-17):y+18,x-12:x+13].max()) for g in h[3:]); c = int(x+.5-(2*s-1)*p.dx)
     if max(energy(g,y,2*c-1-x,9)[0] for g in h[3:])>18: return
     if hi<165 or max(tails(g,y,g.car()[0])[1] for g in h[4:])<18: return
     return Pulse(h[3],s,y,x,p.dx,0,hi,False,False)
+class LockIn:
+    def __init__(self):
+        self.buf,self.ts = np.empty((40,62),'f'),np.empty(40); self.n,self.until = 0,-np.inf
+    def step(self,f,p,mute,event):
+        i = self.n%40; self.n += 1; self.ts[i] = f.t
+        a = f.l[10:50,12:108].reshape(5,8,12,8).transpose(0,2,1,3).reshape(60,64)
+        self.buf[i,:60] = np.partition(a,-4,axis=1)[:,-4:].mean(1)
+        self.buf[i,60:] = f.broad(0),f.broad(1)
+        if event: self.until = f.t+2; return event
+        if self.n<40 or self.n%4 or f.t<=self.until or p is None or p.side>1 or p.sent or p.t<=mute: return
+        if p.end is None or not .55<=f.t-p.t<=1.9 or f.d>95: return
+        s,dur = p.side,p.end-p.t; freq = np.arange(1,2.01,.125)[:,None]; q = self.buf-self.buf.mean(0)
+        z = np.exp(-2j*np.pi*freq*(self.ts-p.t-.5*dur))@q/20
+        amp = abs(z); rho = amp/np.maximum(1e-5,np.sqrt(2*(q*q).mean(0)))
+        r,c = np.divmod(np.arange(60),12); side = c//6==s
+        near = side & (abs(c*8+15.5-p.x)<=12) & (abs(r*8+13.5-p.y)<=10)
+        opp = np.column_stack((amp[:,:60][:,~side].max(1),amp[:,61-s]))
+        ids = np.r_[np.flatnonzero(near),60+s]
+        ok = (rho>=.80)&(amp>=18)&(z.real>=.55*amp)&(.18<=dur*freq)&(dur*freq<=.76)
+        if np.any(ok[:,ids]&(amp[:,ids]>=1.35*opp[:,(ids>=60).astype(int)])):
+            self.until = f.t+2; return s,'faint'
+class Rhythm:
+    # Four-frame averages, staggered by half a cycle. At most one rescue per continuous track.
+    def __init__(self):
+        self.raw,self.avg,self.done = [],[],False
+    def step(self,f,large,mute,event):
+        if event: self.done = True
+        if self.done or f.t<=mute:
+            self.raw.clear(); self.avg.clear(); return event
+        def features(s):
+            a = f.amber(s); y,x = divmod(int(a.argmax()),48); j,i = divmod(int(f.z[s].argmax()),48)
+            return f.pk[s],a[y,x],N(a>=50),x+12+48*s,y+10,i+12+48*s,j+10,N(a>=18),f.p[j+6,i+48*s,1]
+        r,h = self.raw,self.avg
+        r.append(np.array([features(0),features(1)],dtype=np.float32))
+        if len(r)>32: r.pop(0)
+        if len(r)<4: return
+        h.append((f.t,(r[-4]+r[-3]+r[-2]+r[-1])*.25))
+        if len(h)>29: h.pop(0)
+        if len(h)<15 or not .59<f.t-h[-15][0]<.82 or f.d>95: return
+        a,b,c = h[-15][1],h[-8][1],h[-1][1]
+        def match(s):
+            o = 1-s; p,u,m = np.minimum(a[s,:3],c[s,:3]); P,U,M = b[s,:3]
+            op,ou,om = np.maximum(a[o,:3],c[o,:3])
+            def inside(i,dx,dy):
+                if not all(10<=abs(v[s,i]-59.5)<=34 and 15<=v[s,i+1]<=45 for v in (a,c)): return False
+                z = np.array([v[s] for v in r[-18:-14]+r[-4:]])
+                if np.ptp(z[:,i])>dx or np.ptp(z[:,i+1])>dy: return False
+                return i!=3 or np.min(abs(z[:,3]-59.5))>=9
+            if p>=175 and p-P>=78 and u>=32 and u-U>=20 and p>=op+32 and ou<=24 and abs(a[s,4]-c[s,4])<=11 and inside(3,13,23): return True
+            if op>=235 and 23<=m<=100 and M<=.34*m and u>=80 and om<=.45*m and abs(a[s,3]-c[s,3])<=8 and inside(3,13,23): return True
+            if large and c[s,1]<=15 and c[s,0]>=125:
+                for lag in (11,14):
+                    v = h[-1-lag][1]; peak = min(v[s,0],c[s,0])
+                    if v[s,1]>15 or peak<max(125,h[-1-lag//2][1][s,0]+40,v[o,0]+20,c[o,0]+20) or max(v[o,1],c[o,1])>=22: continue
+                    if abs(v[s,6]-c[s,6])>7 or not all(13<=abs(t[s,5]-59.5)<=37 and 16<=t[s,6]<=46 for t in (v,c)): continue
+                    z = np.array([t[s] for t in r[-4-lag:-lag]+r[-4:]])
+                    if np.max(z[:,8])<=103 and np.ptp(z[:,5])<=17 and np.ptp(z[:,6])<=12: return True
+            if p>=228 and p-P>=55 and p>=op+40 and u>=58 and min(a[s,7],c[s,7])>=100 and inside(5,14,13): return True
+            if len(h)<29 or f.t-h[0][0]>1.53 or u<60 or (min(a[s,7],c[s,7])-b[s,7]<4.5 and m<11): return False
+            v = np.array([h[0][1],a,c]); z = v[:,s]; y = z[:,7]; d = y.min()-max(b[s,7],h[7][1][s,7])
+            core = z[:,2].min()
+            if (core>=11 and z[:,2].max()<=60 and max(M,h[7][1][s,2])<=.5*core and v[:,o,2].max()<.55*core
+                and v[:,o,0].min()>=228 and z[:,1].min()>=70 and 14<=abs(z[:,3].mean()-59.5)<=39
+                and np.ptp(z[:,3])<=12 and np.ptp(z[:,4])<=16): return True
+            if d<4.5 or z[:,1].min()<60 or not 14<=abs(z[:,3].mean()-59.5)<=34: return False
+            if np.ptp(z[:,3])>10 or np.ptp(z[:,4])>10 or z[:,4].min()<16: return False
+            opp = v[:,o,7].max()
+            if large and y.max()<18 and opp<4: return True
+            return (y.max()<=75 and y.min()>=18 and z[:,1].min()>=68 and np.ptp(y)<=max(4,.35*d) and d>=12
+                    and (z[:,2].max()<26 or d>=20) and opp-min(b[o,7],h[7][1][o,7])<=17)
+        left,right = match(0),match(1)
+        if left!=right:
+            self.done = True
+            return int(right),'confirmed'
+def screen(h,s,u,large,first,prev=None):
+    # Recheck the actual luminous patch, including rhythm-only rescues.
+    on = h[-4:] if u is None else [f for f in h if f.t>=u.t]
+    if len(on)>4: return  # Partial opening pulse already checked by clipped().
+    off = h[:2]
+    if u is None:
+        def point(f):
+            a = f.amber(s) if f.amber(s).max()>=20 else f.z[s]
+            j,i = divmod(int(a.argmax()),48)
+            return i+12+48*s,j+10
+        x,y = np.median([point(f) for f in on],0).astype(int)
+    else: x,y = u.x,u.y
+    def measure(f):
+        c,l,r,_ = f.car()
+        a = f.amber(s); j,i = np.nonzero(a>=18)
+        j,i = j+10,i+12+48*s
+        m = (abs(i-x)<=14)&(abs(j-y)<=14)
+        X,Y = (i[m].mean(),j[m].mean()) if m.any() else (x,y)
+        p = f.p.astype(np.int16); z = p[:,:,2]-128-(128-p[:,:,1]).clip(0)//2
+        def line(sign):
+            d = (np.arange(96)+12.5-c)*sign
+            return np.convolve(z[:,(d>=10)&(d<=32)].max(1).clip(0),np.ones(4)*.25,'valid')
+        pair = np.minimum(line(-1),line(1))
+        v = p[:,:,0]; g = abs(v[:,2:]-v[:,:-2]).clip(0,50).sum(0)
+        d = np.arange(18,35); a = g[(c-13+(2*s-1)*d).clip(0,93)]
+        dx = (X-c+.5)*(2*s-1)
+        return dx-(r if s else l),dx-d[a.argmax()],a.max(),Y-pair.argmax()-5.5,pair.max(),f.area(s,y,x)
+    gap,edge,contrast,dy,pair,area = np.median([measure(f) for f in on],0)
+    if u is None and contrast>=400 and (gap>6 or gap>0 and pair<20 and area<8): return 'outside'
+    if not large:
+        if first and edge>1 and contrast>=1000 and pair>=65 and gap>=-5 and area<15: return 'edge'
+        if gap>=-6 and dy<-6 and pair>=12 and y<33 and (area<12 or pair>=40 or dy<-9) and (not u or (u.dy or 0)<=-3 or first and area<4): return 'height'
+        if first and dy>8 and pair>=50 and gap>=-5 and area<16: return 'height'
+        if u and prev and not (u.strong or prev.strong) and pair<25 and area<4 and y<=28: return 'speck'
+    if u is None:
+        if min(f.broad(s) for f in on)>150 and area<75: return 'flood'
+        return
+    if not first and prev and u.dy is None and prev.dy is None and abs(u.x-prev.x)>10 and abs(u.dx-prev.dx)>5: return 'drift'
+    base = min(f.area(s,y,x) for f in off)
+    if not u.wide and min(f.pk[1-s] for f in off)>=175 and area<=base+2 and gap>=-8: return 'steady'
+    if first and not large:
+        c = int(x+.5-(2*s-1)*u.dx)
+        def high(f):
+            b = f.p[:max(6,y-8),c-22:c-2]
+            return N((b[:,:,2]>=165)&(b[:,:,0]>=92))
+        red = max(map(high,off)); opp = max(f.pk[1-s] for f in off)
+        if min(map(high,on))>=red+7: return 'stop'
+        if min(map(high,on))>=8 and area<12 or min(f.pk[1-s] for f in off)>=180 and area<5:
+            u.wait = opp,red,high
+            return 'brake'
+def release(f,u):
+    if u is None or u.sent or not getattr(u,'wait',None): return
+    opp,red,high = u.wait
+    if f.pk[1-u.side]>opp+35 or high(f)>=red+7 or f.t-u.t>.75:
+        u.wait = None
+    elif u.end is not None:
+        u.wait = None
+        if .22<=u.end-u.t<=.55: return u.side,'first'
 class CarDetector:
-    def __init__(self,profile='car'):
+    def __init__(self,profile='car',audit=None):
         if profile not in ('car','large'): raise ValueError(profile)
-        self.large = profile=='large'
-        self.h,self.head,self.last,self.mute = [],[],None,-np.inf
+        self.large,self.audit = profile=='large',audit
+        self.h,self.head,self.last,self.mute = [],[],None,-np.inf; self.lock = LockIn(); self.rhythm = Rhythm()
     def step(self,t,P,Lamp,d):
+        prev = self.last
+        e = self.primary(t,P,Lamp,d); f = self.h[-1]
+        event = self.rhythm.step(f,self.large,self.mute,e)
+        if event and event[1] in ('first','confirmed'):
+            u = self.last if e else None
+            if screen(self.h,event[0],u,self.large,event[1]=='first',prev): event = None
+        elif not event: event = release(f,self.last)
+        return self.lock.step(f,self.last,self.mute,event)
+    def primary(self,t,P,Lamp,d):
         t,h = float(t),self.h
         if h and not 0<t-h[-1].t<=.13:
-            h.clear(); self.head,self.last,self.mute = [],None,-np.inf
+            h.clear(); self.lock = LockIn(); self.rhythm = Rhythm(); self.head,self.last,self.mute = [],None,-np.inf
         if len(h)==7: h.pop(0)
         h.append(Frame(t,P,Lamp,d,False))
         if self.head is not None:
@@ -269,44 +465,41 @@ class CarDetector:
         f,prev = h[3],self.last
         if prev is not None:
             closing = prev.end is None; prev.update(f)
-            if (closing and prev.end and prev.strong and prev.side<2 and not prev.sent
-                    and self.head and clipped(self.head,prev)):
+            if (closing and prev.end and prev.strong and prev.side<2 and not prev.sent and self.head and clipped(self.head,prev)):
                 prev.sent = True; return prev.side,'confirmed'
             if f.t-prev.t<.38: return
-        l,r = (candidate(h,0),candidate(h,1)) if len(h)==7 else (None,None)
+        l,r = (candidate(h,0,self.audit),candidate(h,1,self.audit)) if len(h)==7 else (None,None)
         if self.large and len(h)==7 and not (l or r) and f.l[4:26,12:108].max()>=150:
-            b = [Frame(v.t,v.p,v.l,v.d,True) for v in h]
-            l,r = candidate(b,0),candidate(b,1)
+            b = [Frame(v.t,v.p,v.l,v.d,True) for v in h]; l,r = candidate(b,0,self.audit),candidate(b,1,self.audit)
             if l or r: h = b
         u = l or r
-        if (not u and prev and not prev.sent and prev.strong and prev.side<2 and prev.end
-                and .55<=f.t-prev.t<=.85 and .18<=prev.end-prev.t<=.47):
-            u = retry(h,prev)
+        if (not u and prev and not prev.sent and prev.strong and prev.side<2 and prev.end and .55<=f.t-prev.t<=.85 and .18<=prev.end-prev.t<=.47):
+            u = sweep(h,prev) or retry(h,prev)
         if not u:
             if prev and f.t-prev.t<=1.15 or t<=self.mute: return
             b = self.h[-6:] if len(self.h)>=6 else h; l,r = b[3].pk
             if max(l,r)<155 or min(l,r)>140: return
-            u = spot(b,int(r>l))
+            u = candidate(b,int(r>l),self.audit,True)
             if not u or veto(b,u) or not u.strong or not u.extra and (u.dy is None or abs(u.dy)>5): return
         elif l and r:
             self.mute = f.t+1.05
             if abs(l.y-r.y)>5: return
             u.side = 2
+        elif u.wide and not (prev and prev.sent and prev.side==u.side and f.t-prev.t<1.1) and u.y>=18 and u.rise<32 and (u.dy or 0)>0 and h[0].p[::3,::3,0].mean()<55 and crowded(h,u):
+            self.mute = max(self.mute,f.t+.25); return
         elif f.t<=self.mute or veto(h,u): return
-        if u.side<2: u.strong = u.strong or u.extra
+        if u.side<2: u.strong = (u.strong or u.extra) and f.broad(1-u.side)<110 and (not u.wide or 16<=u.x<=103) and (u.y>=16 or u.extra)
         self.last = u
         if u.repeats(prev):
+            if u.side<2 and u.wide and prev.wide and max(u.rise,prev.rise)<19 and not (u.strong and prev.strong or u.glare and prev.glare and .22<=prev.end-prev.t<=.62):
+                if not getattr(prev,'weak',False): u.weak = True; return
             u.sent = True
             if u.side<2: return u.side,'confirmed'
             if not prev.sent: return 0,'hazard'
-        elif u.side<2 and u.strong and (not prev or f.t-prev.t>1.15 or not (prev.sent or prev.strong)
-                or prev.side==u.side and f.t-prev.t>.95):
-            return u.side,'first'
+        elif u.side<2 and u.strong and (not u.wide or u.rise>=9 or u.compact) and (not prev or f.t-prev.t>1.5 or not (prev.sent or prev.strong)): return u.side,'first'
 def detect3(t,P,Lamp,d,profile='car'):
     det = CarDetector(profile)
-    return [(i,*e) for i,x in enumerate(t)
-            if (e:=det.step(x,P[i],None if Lamp is None else Lamp[i],d[i]))]
-
+    return [(i,*e) for i,x in enumerate(t) if (e:=det.step(x,P[i],None if Lamp is None else Lamp[i],d[i]))]
 def _yuv(p):
     b,g,r = p.transpose(2,0,1).astype(np.int16)
     y = (15*b + 75*g + 38*r + 64) >> 7
