@@ -33,6 +33,15 @@ while the brake lamp itself is saturated (a car braking and signalling at once),
 as unknown instead of as "lamp off". Same labelled results as revision 14 (337 real / 10 not real arrows; 114 / 9 on the
 labels kept away from tuning), one more real signal found there, signalled lane changes seen by radar 98 -> 101 of 111,
 no more disagreement under +-1 pixel-value noise than before (59 vs 61), no arrow on steady lamps under picture jitter.
+Revision 22: a signal flashing while the brake lamps are lit. Two additions, both needing the other corner and the
+high-mount lamp to stay as they are: the changing warm light beside a lit red lamp over two flash cycles (the lamp's peak
+can stay saturated all the time), and a faster "pulse train" of three compact amber crests with troughs between them.
+Developed on a public set this module had never seen (UC Merced Vehicle Rear Signal, 655 hand-cropped daytime sequences
+turned into the same two pictures) and judged on this car's recordings. Public set, shown / sequences: signal with brake
+22 -> 52 of 94, without brake 95 -> 97 of 137, arrows on the 405 sequences without a signal 0 -> 0. This car, random
+3.5 s windows of followed vehicles labelled by eye: 197 -> 205 of 250 signals shown, none lost, none on the wrong side;
+windows without a signal that show an arrow 19 -> 20 of 2,985 (the new one is a neighbour's flash). Steady-lamp jitter
+trials still give no arrow.
 """
 import numpy as np
 def route(radar_class, width_m, ground_speed):
@@ -877,6 +886,262 @@ class Adjacent:
             self.phase[s] = f.t
             return True
 
+def _warm_table():
+    v,u = np.ogrid[:256,:256]
+    b,r = 128-u,v-128
+    return np.minimum(np.minimum(2*(b+r-32),3*b-r),5*r).clip(0,105).astype('u1').ravel()
+
+_WARM = _warm_table()
+_LIGHT = (np.arange(256)-150).clip(0).astype('u1')
+
+def _warm_light(p):
+    # Soft intersection of brightness and warm colour. A pure red
+    # fringe, white clipping or dark yellow paint contributes little.
+    if p.dtype!=np.uint8: p = p.clip(0,255).astype('u1')
+    uv = p[...,1:].view('<u2')[...,0]
+    return np.minimum(_LIGHT[p[...,0]],_WARM[uv])
+
+class RedCycles:
+    """Confirm a local emitter through two complete cycles over lit tails."""
+    def __init__(self):
+        self.buf = []
+        self.until = -np.inf
+        self.levels = []
+
+    @staticmethod
+    def local(b,j,s):
+        # Five plateaus, four native pictures per plateau. Use the three
+        # troughs as a rear reference independent of the proposed flashes.
+        p = np.array([[f.p[8:42] for f,_ in b[k*j:k*j+4]] for k in range(5)])
+        avg = p.mean(1,dtype=np.float32)
+        off = avg[::2].mean(0)
+        red = np.minimum(off[...,0]-32,off[...,2]-150).clip(0)
+        def tail(k):
+            start = 4+48*k
+            z = np.pad(red[:,start:start+40],((1,0),(1,0))).cumsum(0).cumsum(1)
+            mass = z[6:,8:]-z[:-6,8:]-z[6:,:-8]+z[:-6,:-8]
+            y,x = divmod(int(mass.argmax()),mass.shape[1])
+            x += start
+            if mass.max()<4*48: return
+            if min(g[y:y+6,x:x+8,2].max() for g in avg[::2])<165: return
+            return x+3.5,y+2.5
+        left,right = tail(0),tail(1)
+        if not left or not right: return False
+        if not PX<=right[0]-left[0]<=1.9*PX or abs(left[1]-right[1])>.24*PX: return False
+        # Compare both rises to the same OFF image. Require compact
+        # positive residuals at the housing and actual added light.
+        tx,ty = right if s else left
+        x0 = 4+48*s
+        w = _warm_light(p[:,:,:,x0:x0+40]).mean(1)
+        low = w[::2].mean(0)
+        yy,xx = np.ogrid[:34,:40]
+        for k in (1,3):
+            z = (w[k]-low).clip(0)
+            total = z.sum()
+            if total<=0: return False
+            x,y = (xx*z).sum()/total,(yy*z).sum()/total
+            if abs(x+x0-tx)>.30*PX or abs(y-ty)>.24*PX: return False
+            z *= (abs(xx-x)<=7)&(abs(yy-y)<=5)
+            if z.sum()<.70*total: return False
+            dy,du,dv = ((avg[k]-off)[:,x0:x0+40]*z[...,None]).sum((0,1))/z.sum()
+            if dy<20 or du>-6 or dv>dy*.5: return False
+            on = [f for f,_ in b[k*j:k*j+4]]
+            if any(f.others for f in on):
+                point = (round(x+x0)+12,round(y)+12)
+                if screen(on,s,None,False,False,point_xy=point): return False
+        return True
+
+    def step(self,f,event,mute):
+        b = self.buf
+        if event and event[1]!='faint': self.until = f.t+1.7
+        if f.t<=mute or f.d>95 or b and f.t-b[-1][0].t>.11:
+            b.clear()
+            self.levels.clear()
+        if f.t<=mute or f.d>95: return
+        w = _warm_light(f.p[8:42]).reshape(34,2,48)[:,:,4:44].sum((0,2),dtype=np.int32)
+        b.append((f,w))
+        if len(b)>44: b.pop(0)
+        if len(b)<4: return
+        levels = self.levels
+        z = w+b[-2][1]+b[-3][1]+b[-4][1]
+        levels.append((int(z[0]),int(z[1])))
+        if len(levels)>41: levels.pop(0)
+        if len(b)<24 or f.t<=self.until or event: return
+        if any(sum(g.pk[s] for g,_ in b[-4:])<4*120 for s in (0,1)): return
+        # At 20 Hz a half-period is 5..10 samples. Check actual time
+        # and the signed cosine projection after a cheap plateau test.
+        for j in range(5,min(10,(len(b)-4)//4)+1):
+            a,p,c,q,e = levels[-1-4*j::j]
+            def contrast(s):
+                high = min(p[s],q[s])
+                low = max(a[s],c[s],e[s])
+                gap = high-low
+                # Four-frame sums. A 100-unit per-frame gain is about
+                # two extra pixels 50 luma levels above the floor.
+                if gap<400 or 6*gap<a[s]+c[s]+e[s] or gap<low-min(a[s],c[s],e[s]): return 0
+                return gap
+            left,right = contrast(0),contrast(1)
+            if not left and not right: continue
+            s = int(right>left)
+            group = b[-4*j-4:]
+            period = (f.t-group[3][0].t)/2
+            if not .48<=period<=1.02: continue
+            if any(min(sum(g.pk[h] for g,_ in group[k:k+4]) for h in (0,1))<4*120
+                   for k in (0,2*j)): continue
+            t = np.array([g.t for g,_ in group])
+            wave = -np.cos((2*np.pi/period)*(t-t[:4].mean()))
+            wave -= wave.mean()
+            v = np.array([q for _,q in group])
+            d = v-v.mean(0)
+            z = wave@d
+            if z[s]<.80*np.sqrt((wave@wave)*(d[:,s]@d[:,s])) or abs(z[1-s])>.35*z[s]: continue
+            if self.local(group,j,s):
+                self.until = f.t+1.7
+                return s,'confirmed'
+
+# A softer luma floor than RedCycles. Count bright amber inside a red
+# housing without asking for a change in the maximum Lamp pixel.
+def _signal_table():
+    v,u = np.ogrid[:256,:256]
+    b,r = 128-u,v-128
+    return np.minimum(np.minimum(2*b-30,3*b-1.5*r-20),4*r-12).clip(0,105).astype('u1').ravel()
+
+_SIGNAL = _signal_table()
+_GAIN = (np.arange(256)-105).clip(0,105).astype('u1')
+
+def _signal(p):
+    if p.dtype!=np.uint8: p = p.clip(0,255).astype('u1')
+    return np.minimum(_GAIN[p[...,0]],_SIGNAL[p[...,1:].view('<u2')[...,0]])
+
+class PulseTrain:
+    """Three compact amber crests and two intervening returns to baseline."""
+    def __init__(self):
+        self.buf = []
+        self.until = -np.inf
+
+    def step(self,f,event,mute):
+        b = self.buf
+        if event and event[1]!='faint':
+            b.clear()
+            self.until = f.t+1.7
+        if f.t<=mute or f.d>95 or b and f.t-b[-1][0].t>.11: b.clear()
+        if f.t<=mute or f.d>95 or f.t<=self.until: return
+        a = _signal(f.p[5:45]).reshape(40,2,48)[:,:,5:43].sum((0,2),dtype=np.int32)
+        # Store the per-frame energy and the sum of two consecutive frames.
+        x,y = int(a[0]),int(a[1])
+        b.append((f,x,y,x+b[-1][1] if b else x,y+b[-1][2] if b else y))
+        if len(b)>56: b.pop(0)
+        if event or len(b)<17: return
+        for s in (0,1):
+            hi = b[-1][3+s]
+            if hi<180 or f.pk[s]<125: continue
+            # n spans two periods. Half-frame periods matter on sparse video.
+            # The rapid end (5-8 frames) is ambiguous at an unknown rate.
+            for n in range(10,min(len(b)-1,37)):
+                t = f.t-b[-1-n][0].t
+                if t<.48 or t>2: continue
+                mid = (n+1)//2
+                p,q = b[-1-n][3+s],b[-1-mid][3+s]
+                high = min(hi,p,q)
+                if high<180 or high<.45*max(hi,p,q): continue
+                j,k = (n+2)//4,(3*n+2)//4
+                l,r = b[-1-j][3+s],b[-1-k][3+s]
+                gap = high-max(l,r)
+                if gap<150 or gap<.3*max(l,r) or gap<abs(l-r): continue
+                o = 4-s
+                opp = [b[-1-i][o] for i in (0,j,mid,k,n)]
+                if max(opp)-min(opp)>.55*gap: continue
+                # At the fast end a pair of apparent cycles is easily
+                # aliased. Require an earlier crest and valley as well.
+                if t<.96:
+                    first = n+mid
+                    if first+2>len(b): continue
+                    prev = b[-1-first][3+s]
+                    trough = b[-1-n-j][3+s]
+                    if min(prev,high)-max(l,r,trough)<.75*gap: continue
+                    if abs(b[-1-first][0].t-(f.t-1.5*t))>.12: continue
+                group = b[-n-2:]
+                if self.check(group,s,t*.5,(0,j,mid,k,n)):
+                    self.until = f.t+1.7
+                    b.clear()
+                    return s,'confirmed'
+
+    @staticmethod
+    def check(g,s,period,idx):
+        ts = np.array([a[0].t for a in g])
+        w = np.cos((ts-ts[-2:].mean())*(2*np.pi/period))
+        w -= w.mean()
+        v = np.array([a[1:3] for a in g],float)
+        v -= v.mean(0)
+        dot = w@v
+        if dot[s]<.75*np.sqrt((w@w)*(v[:,s]@v[:,s])) or abs(dot[1-s])>.25*dot[s]: return False
+        # Reject even a dimmer synchronized flasher on the other side.
+        if dot[1-s]>.50*np.sqrt((w@w)*(v[:,1-s]@v[:,1-s])): return False
+        pairs = [g[-i-2:len(g)-i] for i in idx]
+        # A dim hazard can modulate Lamp even when its colour is washed out.
+        other = [sum(a[0].pk[1-s] for a in pair) for pair in pairs]
+        if min(other[::2])-max(other[1::2])>=60: return False
+        p = np.array([[a[0].p[5:45] for a in pair] for pair in pairs])
+        avg = p.mean(1,dtype=np.float32)
+        off = avg[1::2].mean(0)
+        start = 5+48*s
+        roi = np.s_[:,start:start+38]
+        sig = _signal(p[:,:,:,start:start+38]).mean(1,dtype=np.float32)
+        low = sig[1::2].mean(0)
+        yy,xx = np.ogrid[:40,:38]
+        xy = []
+        # Motion shifts energy between neighbouring pixels. Require net
+        # gain as well as a compact positive difference on every crest.
+        for i in (0,2,4):
+            z = (sig[i]-low).clip(0)
+            mass = z.sum()
+            if mass<75 or sig[i].sum()-low.sum()<.65*mass: return False
+            x,y = (xx*z).sum()/mass,(yy*z).sum()/mass
+            if not 13<=(x+start-47.5)*(2*s-1)<=31 or not 9<=y+5<=41: return False
+            z *= (abs(xx-x)<=6)&(abs(yy-y)<=5)
+            if z.sum()<.78*mass: return False
+            patch = avg[i][roi]
+            dy,du,dv = ((patch-off[roi])*z[...,None]).sum((0,1))/z.sum()
+            if dy<40 or du>-12 or dv>.55*dy: return False
+            if ((patch[...,2]-128)*z).sum()>1.25*((128-patch[...,1])*z).sum(): return False
+            xy.append((x+start,y))
+        if np.ptp(xy,0).max()>5: return False
+        x,y = np.mean(xy,0)
+        X,Y = round(x),round(y)
+        # A steady clipped lamp that moves can leave a large positive
+        # residual. Compare the brightest warm pixels anywhere in the
+        # housing, independently in each picture, with exposure normalized.
+        # A shift within the aperture cannot increase these order statistics.
+        def top(a,n=8):
+            v = a.reshape(5,2,-1)
+            return np.partition(v,-n,axis=-1)[:,:,-n:].mean(-1)
+        def rise(v):
+            level = (v*scale).mean(1)
+            return level[::2].min()-level[1::2].max()
+        exposure = p[:,:,::2,12:84:2,0].mean((2,3))
+        scale = exposure.mean()/exposure.clip(25)
+        crop = p[:,:,max(0,Y-8):Y+9,X-10:X+11].astype(np.float32)
+        lum,u,v = crop.transpose(4,0,1,2,3)
+        amber = np.minimum(128-u,2*(128-u)-(v-128)).clip(0)
+        if rise(top(amber))<12 or rise(top((lum-105).clip(0)*amber))<1500: return False
+        # The high stop lamp and opposite corner must stay stable too.
+        stop = p[:,:,:max(6,Y-4),38:58,2].astype(np.float32)
+        opposite = p[:,:,:,53-48*s:91-48*s,0]
+        if np.ptp(top((stop-155).clip(0)).mean(1))>20: return False
+        if np.ptp(top(opposite).mean(1))>24: return False
+        def tail(i):
+            a = off[max(0,Y-8):Y+9,5+48*i:43+48*i]
+            red = np.minimum(a[...,0]-25,a[...,2]-142).clip(0)
+            if i==s:
+                red *= abs(np.arange(5+48*i,43+48*i)-x)<=10
+            return float(np.partition(red.ravel(),-6)[-6:].mean())
+        if min(tail(0),tail(1))<10: return False
+        on = [a[0] for pair in pairs[::2] for a in pair]
+        if min(a.pk[s] for a in on)<120: return False
+        for window in (on[:4],on[2:]):
+            if screen(window,s,None,False,False,point_xy=(X+12,Y+9)): return False
+        return True
+
 class CarDetector:
     def __init__(self,profile='car',audit=None):
         if profile not in ('car','large'): raise ValueError(profile)
@@ -885,6 +1150,8 @@ class CarDetector:
     def reset(self):
         self.h,self.head,self.last,self.mute = [],[],None,-np.inf
         self.adj = Adjacent()
+        self.cycles = RedCycles()
+        self.train = PulseTrain()
         self.lock,self.rhythm = LockIn(),Rhythm()
         self.repeat,self.history = CoreRepeat(),[]
     def step(self,t,P,Lamp,d,others=None):
@@ -913,7 +1180,10 @@ class CarDetector:
         rescue = self.repeat.step(f,self.h,self.large,self.mute,event,self.last)
         event = self.lock.step(f,self.last,self.mute,event or rescue)
         extra = self.adj.step(f,event,self.mute)
-        return event or extra
+        confirm = self.cycles.step(f,event or extra,self.mute)
+        event = event or extra or confirm
+        train = self.train.step(f,event,self.mute) if not self.large else None
+        return event or train
     def primary(self,t,P,Lamp,d):
         t,h = float(t),self.h
         if h and not 0<t-h[-1].t<=.30+1e-9:
