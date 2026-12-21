@@ -104,7 +104,10 @@ def draw_turn_icons(renderer, rect, rl, now=None):
     if pt is None:
       continue
     x, bottom = map(float, pt)
-    cy = bottom - 36
+    # A vehicle nearer than about 9 m has its road point in the bottom band of the screen, where nothing is drawn: until
+    # 2026-12-21 its arrow was dropped (the car waiting in front at a light never showed one). Now the arrow is drawn at
+    # the lowest allowed height instead.
+    cy = min(bottom - 36, rect.y + rect.height - 190 - ARROW_HALF - 4)
     p = arrow_shape(x, cy, side)
     xs = [q[0] for q in p]
     if not (rect.x + 8 < min(xs) and max(xs) < rect.x + rect.width - 8 and rect.y + 80 < cy < rect.y + rect.height - 190):
