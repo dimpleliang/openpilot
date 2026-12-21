@@ -42,6 +42,14 @@ turned into the same two pictures) and judged on this car's recordings. Public s
 3.5 s windows of followed vehicles labelled by eye: 197 -> 205 of 250 signals shown, none lost, none on the wrong side;
 windows without a signal that show an arrow 19 -> 20 of 2,985 (the new one is a neighbour's flash). Steady-lamp jitter
 trials still give no arrow.
+Revision 23: the flash's light growth is measured over the strongest 4, 8 and 16 pixels instead of 8 only (a small emitter
+was diluted, a large saturated one hid its flashing rim); a signal on a vehicle whose tail lamps are not lit no longer
+needs a red lamp pair when its rear outline is steady between the flashes; a flashing blob must belong to this vehicle's
+own pair of lamp housings, which removes an arrow that came from the neighbouring vehicle's signal; the search for the
+housings no longer prefers one side (one arrow appeared on a mirrored picture before). Public set: 149 -> 160 of 231
+signals shown (with brake 52 -> 57 of 94, without 97 -> 103 of 137), still no arrow on the 405 sequences without a signal,
+mirrored or not. This car: the same 205 of 250 signal windows, windows without a signal that show an arrow 20 -> 19
+of 2,985.
 """
 import numpy as np
 def route(radar_class, width_m, ground_speed):
@@ -231,6 +239,16 @@ def validate(h,s,y,x,lo,hi,wide):
     surge = (wide and p[:,:,0].mean()<75 and t>=65 and q>=50 and hi-lo>=16 and h[-1].area(s,y,x)>lo+70
              and min(v.area(s,y,x) for v in (g,k))>=lo+45 and max(f.broad(1-s) for f in h[3:])<30)
     u.extra = surge or (not yellow or hi-lo>=78 and q>=45) and bright(h,s,y,x,c,dx,dX,t)
+    # A high source beyond the usual first-pulse radius may be
+    # above another vehicle. The body axis is a half-pixel boundary:
+    # edge() samples one phase of the gradient. For a single elevated
+    # flash require support in the reflected phase too. Retain the
+    # original pulse for pairing even if promotion fails.
+    if u.extra and not f.large and dx>27 and (u.dy or 0)<-.175*PX:
+        C,L,R,_ = body(f.p[:,::-1],False,f.d>=55)
+        offset = (119.5-x-C)*(1-2*s)
+        margin = 3 if not wide and f.d>=45 and offset<=30 else 1
+        if not 11<=offset<=min(32,(L if s else R)+margin): u.extra = False
     if f.large and t<38 or wide and hi-lo<12 and abs(a.car()[0]-b.car()[0])>20: u.strong = u.extra = False
     return u
 def burst(h,s,m=None):
@@ -901,6 +919,27 @@ def _warm_light(p):
     uv = p[...,1:].view('<u2')[...,0]
     return np.minimum(_LIGHT[p[...,0]],_WARM[uv])
 
+def _outboard(s,x,tx):
+    # tx is the centre of an eight-pixel tail housing. Allow the
+    # indicator to sit next to it, with room for motion between phases.
+    return (x-tx)*(2*s-1)>.20*PX
+
+def _tail_pair(off,troughs):
+    red = np.minimum(off[...,0]-32,off[...,2]-150).clip(0)
+    def tail(k):
+        start = 4+48*k
+        z = np.pad(red[:,start:start+40],((1,0),(1,0))).cumsum(0).cumsum(1)
+        mass = z[6:,8:]-z[:-6,8:]-z[6:,:-8]+z[:-6,:-8]
+        # Equal maxima are common on clipped lamps. Break ties
+        # from the outside of the vehicle on both sides.
+        y,x = divmod(int((mass[:,::-1] if k else mass).argmax()),mass.shape[1])
+        if k: x = mass.shape[1]-1-x
+        x += start
+        if mass.max()<4*48: return
+        if min(g[y:y+6,x:x+8,2].max() for g in troughs)<165: return
+        return x+3.5,y+2.5
+    return tail(0),tail(1)
+
 class RedCycles:
     """Confirm a local emitter through two complete cycles over lit tails."""
     def __init__(self):
@@ -915,17 +954,7 @@ class RedCycles:
         p = np.array([[f.p[8:42] for f,_ in b[k*j:k*j+4]] for k in range(5)])
         avg = p.mean(1,dtype=np.float32)
         off = avg[::2].mean(0)
-        red = np.minimum(off[...,0]-32,off[...,2]-150).clip(0)
-        def tail(k):
-            start = 4+48*k
-            z = np.pad(red[:,start:start+40],((1,0),(1,0))).cumsum(0).cumsum(1)
-            mass = z[6:,8:]-z[:-6,8:]-z[6:,:-8]+z[:-6,:-8]
-            y,x = divmod(int(mass.argmax()),mass.shape[1])
-            x += start
-            if mass.max()<4*48: return
-            if min(g[y:y+6,x:x+8,2].max() for g in avg[::2])<165: return
-            return x+3.5,y+2.5
-        left,right = tail(0),tail(1)
+        left,right = _tail_pair(off,avg[::2])
         if not left or not right: return False
         if not PX<=right[0]-left[0]<=1.9*PX or abs(left[1]-right[1])>.24*PX: return False
         # Compare both rises to the same OFF image. Require compact
@@ -940,7 +969,7 @@ class RedCycles:
             total = z.sum()
             if total<=0: return False
             x,y = (xx*z).sum()/total,(yy*z).sum()/total
-            if abs(x+x0-tx)>.30*PX or abs(y-ty)>.24*PX: return False
+            if _outboard(s,x+x0,tx) or abs(x+x0-tx)>.30*PX or abs(y-ty)>.24*PX: return False
             z *= (abs(xx-x)<=7)&(abs(yy-y)<=5)
             if z.sum()<.70*total: return False
             dy,du,dv = ((avg[k]-off)[:,x0:x0+40]*z[...,None]).sum((0,1))/z.sum()
@@ -1118,12 +1147,18 @@ class PulseTrain:
         def rise(v):
             level = (v*scale).mean(1)
             return level[::2].min()-level[1::2].max()
-        exposure = p[:,:,::2,12:84:2,0].mean((2,3))
+        exposure = p[:,:,::2,12:84,0].mean((2,3))
         scale = exposure.mean()/exposure.clip(25)
         crop = p[:,:,max(0,Y-8):Y+9,X-10:X+11].astype(np.float32)
         lum,u,v = crop.transpose(4,0,1,2,3)
         amber = np.minimum(128-u,2*(128-u)-(v-128)).clip(0)
-        if rise(top(amber))<12 or rise(top((lum-105).clip(0)*amber))<1500: return False
+        # Sample the same area in all five phases. A small emitter
+        # dilutes at eight pixels, a wide one can clip the brightest
+        # eight while the adjacent pixels still gain light and colour.
+        light = (lum-105).clip(0)*amber
+        def added(n):
+            return rise(top(amber,n))>=12 and rise(top(light,n))>=1500
+        if not any(added(n) for n in (8,4,16)): return False
         # The high stop lamp and opposite corner must stay stable too.
         stop = p[:,:,:max(6,Y-4),38:58,2].astype(np.float32)
         opposite = p[:,:,:,53-48*s:91-48*s,0]
@@ -1135,7 +1170,20 @@ class PulseTrain:
             if i==s:
                 red *= abs(np.arange(5+48*i,43+48*i)-x)<=10
             return float(np.partition(red.ravel(),-6)[-6:].mean())
-        if min(tail(0),tail(1))<10: return False
+        # Use the same OFF-state housing reference as RedCycles.
+        # A reliable pair constrains the outer boundary on both paths.
+        left,right = _tail_pair(off,avg[1::2])
+        paired = (left and right and PX<=right[0]-left[0]<=1.9*PX and abs(left[1]-right[1])<=.24*PX)
+        if paired and any(_outboard(s,a,(right if s else left)[0]) for a,_ in xy): return False
+        if min(tail(0),tail(1))<10:
+            # In daylight the two unlit lenses can have no red core.
+            # Require a strong colour change, a stable rear silhouette
+            # across the troughs and a source inside its outer edge.
+            if paired or rise(top(amber,4))<24 or rise(top(light,4))<2000: return False
+            cars = [a[0].car() for pair in pairs[1::2] for a in pair]
+            if max(c[3] for c in cars)>10 or np.ptp([c[0] for c in cars])>4: return False
+            for c,l,r,_ in cars:
+                if not 12<=(x+12.5-c)*(2*s-1)<=(r if s else l): return False
         on = [a[0] for pair in pairs[::2] for a in pair]
         if min(a.pk[s] for a in on)<120: return False
         for window in (on[:4],on[2:]):
