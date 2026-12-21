@@ -28,7 +28,7 @@ from collections import deque
 
 import numpy as np
 
-VERSION = 10   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
+VERSION = 11   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
               #    controls picked at random, association by lowest cost with predicted distance
               # 3: no speed limit, a control every 60 s, 16 GB
               # 4: turn signals by ars510_turn.py (rhythm of the lamp, routed by the radar's class) instead of the picture classifier
@@ -41,6 +41,7 @@ VERSION = 10   # 2: 2x2 mean instead of every second pixel, switch-over with hys
               #    the status line says which is in use (pic: c / numpy / building)
               # 9: detector revision 22 (a signal flashing while the brake lamps are lit); nothing else changed
               # 10: detector revision 23; nothing else changed
+              # 11: detector revision 25; nothing else changed
 LAMP_DIR = os.environ.get("LAMP_DIR", "/data/media/0/lampcap")
 OBJECTS = "/dev/shm/ars510_objects.json"      # written by selfdrive/car/ars_observer.py: [time, [[d, y], ...]]
 TOTAL_LIMIT_MB = 16000       # about 1,600 full episodes

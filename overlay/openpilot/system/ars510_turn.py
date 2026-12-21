@@ -50,6 +50,15 @@ housings no longer prefers one side (one arrow appeared on a mirrored picture be
 signals shown (with brake 52 -> 57 of 94, without 97 -> 103 of 137), still no arrow on the 405 sequences without a signal,
 mirrored or not. This car: the same 205 of 250 signal windows, windows without a signal that show an arrow 20 -> 19
 of 2,985.
+Revision 24: besides the rhythm of the whole lamp, single rising and falling edges of the flash are measured (three
+matching edges with a return to the dark level between them confirm), which finds signals whose flash shape is imperfect.
+Revision 25: a small amber spot above and outside the vehicle's own red lamp housing has to repeat before an arrow is
+shown (2026-12-21 on the road: the signal of a car further ahead, half hidden, flashed beside the left lamp of the car
+directly in front and gave it a "left" arrow), and an apparent falling edge while the opposite lamp moves in the picture
+is no first flash (a lamp hidden and uncovered by something passing). Public set: 160 -> 168 of 231 signals shown, no
+arrow on the 405 sequences without a signal, mirrored or not, and the one wrong-side arrow there is gone. This car: the
+same 205 of 250 signal windows and 19 of 2,985 windows without a signal; the road case above is silent, the arrows on the
+vehicles around it stay.
 """
 import numpy as np
 def route(radar_class, width_m, ground_speed):
@@ -706,6 +715,23 @@ def lamp_point(on,s):
         return i+12+48*s,j+10
     return np.median([point(f) for f in on],0).astype(int)
 
+def _above_tail(on,s,x,y):
+    # Localise the small amber spot and the two red lenses in the SAME
+    # frame. Pitch and radar centring errors move all three together.
+    def separate(f):
+        p = f.p[5:45].astype(np.int16)
+        left,right = _tail_pair(p,[p])
+        if not (left and right and PX<=right[0]-left[0]<=1.9*PX
+                and abs(left[1]-right[1])<=.15*PX): return False
+        tx,ty = right if s else left
+        j,i = np.nonzero(f.patch(s,y,x,6,5)>=16)
+        if not len(i): return False
+        # From the clipped Lamp patch to the P[5:45] lens coordinates.
+        ax = i.mean()+max(x-6,12+48*s)-12
+        ay = j.mean()+max(y-5,f.top)-9
+        return ay<ty-4 and (ax-tx)*(2*s-1)>=2
+    return sum(map(separate,on))*2>len(on)
+
 def screen(h,s,u,large,first,prev=None,point_xy=None,history=None,anchor=None):
     # Recheck the actual luminous patch, including rhythm-only rescues.
     on = h[-4:] if u is None else [f for f in h if f.t>=u.t]
@@ -755,6 +781,9 @@ def screen(h,s,u,large,first,prev=None,point_xy=None,history=None,anchor=None):
     base = min(f.area(s,y,x) for f in off)
     if not u.wide and min(f.pk[1-s] for f in off)>=175 and area<=base+2 and gap>=-8: return 'steady'
     if first and not large:
+        # A small flash above and outboard of an established red pair
+        # may be a more distant car. Leave the pulse available to repeat.
+        if pair>=40 and area<8 and dy<-.10*PX and _above_tail(on,s,x,y): return 'height'
         c = int(x+.5-(2*s-1)*u.dx)
         def high(f):
             b = f.p[:max(6,y-8),c-22:c-2]
@@ -1042,6 +1071,189 @@ def _signal(p):
     if p.dtype!=np.uint8: p = p.clip(0,255).astype('u1')
     return np.minimum(_GAIN[p[...,0]],_SIGNAL[p[...,1:].view('<u2')[...,0]])
 
+class FlashEdges:
+    """Check a strong flash or two matching transitions independently of phase.
+
+    Read the contiguous, unmuted PulseTrain history. Each entry holds
+    (frame, left, right, two-frame left sum, two-frame right sum). Never
+    feed these extra arrows back into the original pulse trackers.
+    """
+    def __init__(self):
+        self.last = [[],[]]
+        self.until = self.first_until = -np.inf
+
+    def step(self,b):
+        if len(b)<4:
+            self.last = [[],[]]
+            return
+        f = b[-1][0]
+        if f.t<=self.until: return
+        for s in (0,1):
+            h = self.last[s]
+            # The ON timestamp of a falling edge can lag the newest
+            # frame. Expire by observation time, keeping history bounded.
+            while h and (f.t-h[0][0]>2.4 or h[0][0]<b[0][0].t): h.pop(0)
+            if len(h)>=56: h.pop(0)
+            # Two native frames per plateau, skipping 0..2 transition
+            # pictures. Prefer one skipped picture at a gradual edge.
+            for lag in (3,2,4):
+                if len(b)<lag+2: continue
+                diff = b[-1][3+s]-b[-1-lag][3+s]
+                if abs(diff)<100: continue
+                rise = diff>0
+                x,y = (-1,-1-lag) if rise else (-1-lag,-1)
+                if min(b[x][1+s],b[x-1][1+s])<max(b[y][1+s],b[y-1][1+s])+25: continue
+                if abs(b[x][4-s]-b[y][4-s])>.4*abs(diff): continue
+                if min(b[x][0].pk[s],b[x-1][0].pk[s])<140: continue
+                on = [b[x-1][0],b[x][0]]
+                off = [b[y-1][0],b[y][0]]
+                if abs(on[-1].t-off[-1].t)>.28: continue
+                result = self.measure(on,off,s)
+                if not result: continue
+                X,Y,strong = result
+                t = on[-1].t
+                peak = b[x][3+s]
+                low = b[y][3+s]
+                # Check an actual return between the two bright intervals.
+                for u,i,j,up,hi,lo in h:
+                    if up!=rise or not .26<=t-u<=1.05: continue
+                    if abs(X-i)>4 or abs(Y-j)>4: continue
+                    if min(hi,peak)-max(lo,low)<max(100,.4*abs(diff),.4*(hi-lo)): continue
+                    interval = [v for v in b if v[0].t>=u]
+                    # Demand two contiguous plateaus that actually differ
+                    # across the interval. Ignore isolated extrema.
+                    samples = [v[3+s] for v in interval if v[0].t<=t]
+                    mid = .5*(min(hi,peak)+max(lo,low))
+                    bright = [v>=mid for v in samples]
+                    if not .25<=sum(bright)/len(bright)<=.80: continue
+                    if sum(a!=c for a,c in zip(bright,bright[1:]))!=2: continue
+                    if len(interval)<5: continue
+                    if not any(v[0].t<on[0].t and v[3+s]<=max(low,lo) for v in interval[2:]): continue
+                    opposite = [v[4-s] for v in interval]
+                    if max(opposite)-min(opposite)>max(100,.5*min(abs(diff),hi-lo)): continue
+                    lamps = [v[0].pk[1-s] for v in interval]
+                    smooth = [a+c for a,c in zip(lamps,lamps[1:])]
+                    if max(smooth)-min(smooth)>120: continue
+                    # A third matching edge provides an independent
+                    # period. A single dip in a steady lamp cannot qualify.
+                    if not any(up2==rise and abs(a-X)<=4 and abs(bx-Y)<=4
+                               and .75*(t-u)<=u-v<=1.25*(t-u)
+                               and min(p,peak,hi)-max(q,low,lo)>=100
+                               for v,a,bx,up2,p,q in h): continue
+                    self.until = f.t+1.7
+                    return s,'confirmed'
+                h.append((t,X,Y,rise,peak,low))
+                # A single flash needs three ON frames at one paired
+                # housing. If the track opens lit, require a short,
+                # uninterrupted plateau back to its very first picture.
+                if not strong or f.t<=self.first_until: break
+                if rise:
+                    if lag<3: break
+                elif (len(b)<lag+3 or t-b[0][0].t>.45 or
+                      min(v[1+s] for v in b[:-lag])<low*.5+100): break
+                third = b[x-2][0]
+                if b[x-2][1+s]>=low*.5+100 and .075<=t-third.t<=.18:
+                    start = self.measure([third,on[0]],off,s)
+                    if start and start[2] and abs(start[0]-X)<=2 and abs(start[1]-Y)<=2:
+                        # Without a rise, motion can mimic a fall if the
+                        # low plateau still contains enough amber for a
+                        # whole edge (the 100-unit minimum above).
+                        # Use the opposite lens as an independent reference
+                        # for registration across the edge, with the same
+                        # two-pixel tolerance as within the bright plateau.
+                        if not rise and low>=100 and not self.registered(on,off,s): break
+                        self.first_until = f.t+1.7
+                        return s,'first'
+                break
+
+    @staticmethod
+    def registered(on,off,s):
+        def reference(frames):
+            p = np.array([f.p[5:45] for f in frames])
+            return _tail_pair(p.mean(0,dtype=np.float32),p)[1-s]
+        a,b = reference(on),reference(off)
+        return a and b and abs(a[0]-b[0])<=2 and abs(a[1]-b[1])<=2
+
+    @staticmethod
+    def measure(on,off,s):
+        p = np.array([f.p[5:45] for f in off+on])
+        a = p[:2].mean(0,dtype=np.float32)
+        d = p[2:].mean(0,dtype=np.float32)
+        x0 = 5+48*s
+        roi = np.s_[:,x0:x0+38]
+        # Require a net gain, not just positive residuals from motion.
+        sig = _signal(p[:,:,x0:x0+38]).astype(np.float32)
+        z = sig[2:].mean(0)-sig[:2].mean(0)
+        net = z.sum()
+        z = z.clip(0)
+        mass = z.sum()
+        if mass<60 or net<.60*mass: return
+        yy,xx = np.ogrid[:40,:38]
+        x,y = (xx*z).sum()/mass,(yy*z).sum()/mass
+        if not 14<=(x+x0-47.5)*(2*s-1)<=30 or not 6<=y<=35: return
+        z *= (abs(xx-x)<=6)&(abs(yy-y)<=5)
+        if z.sum()<.78*mass: return
+        dy,du,dv = ((d[roi]-a[roi])*z[...,None]).sum((0,1))/z.sum()
+        if dy<40 or du>-12 or dv>.55*dy: return
+        if ((d[roi][...,2]-128)*z).sum()>1.25*((128-d[roi][...,1])*z).sum(): return
+        x += x0
+        X,Y = round(x),round(y)
+        if min(f.peak(Y+9,X+12,6) for f in on)<140: return
+        def top(u,n=4):
+            return np.partition(u.reshape(4,-1),-n,axis=1)[:,-n:].mean(1)
+        # Order statistics can move inside a housing. Compensate
+        # illumination before comparing chroma and emitted light.
+        exp = p[:,::2,12:84,0].mean((1,2))
+        scale = exp.mean()/exp.clip(25)
+        def gain(u):
+            v = top(u)*scale
+            return v[2:].mean()-v[:2].mean()
+        crop = p[:,max(0,Y-8):Y+9,X-10:X+11].astype(np.float32)
+        lum,u,v = crop.transpose(3,0,1,2)
+        amber = np.minimum(128-u,2*(128-u)-(v-128)).clip(0)
+        color = gain(amber)
+        light = gain((lum-105).clip(0)*amber)
+        if color<12 or light<1500: return
+        # Hue alone is unstable over saturated brakes. Require a rise
+        # in actual luminance or in the independent native Lamp peak.
+        brightness = top(lum,16)*scale
+        delta = brightness[2:].mean()-brightness[:2].mean()
+        peak = min(f.peak(Y+9,X+12,7) for f in on)-max(f.peak(Y+9,X+12,7) for f in off)
+        # A saturated core may only grow in area.
+        area = (lum*scale[:,None,None]-150).clip(0).sum((1,2))
+        if delta<8 and peak<40 and area[2:].mean()-area[:2].mean()<200: return
+        if np.ptp(exp)>.12*exp.mean(): return
+        other = p[:,:,53-48*s:91-48*s]
+        stop = np.array([f.p[:max(6,Y+1),38:58] for f in off+on])
+        def change(q):
+            v = top(q,8)
+            return abs(v[:2].mean()-v[2:].mean())
+        if change(other[...,0])>24: return
+        for q in (other,stop):
+            if change((q[...,2].astype(np.float32)-150).clip(0))>18: return
+        if min(f.pk[1-s] for f in on)-max(f.pk[1-s] for f in off)>32: return
+        # Without a reliable pair, only repeated flashes can qualify.
+        # A single visible opposite lens can corroborate the body axis.
+        l,r = _tail_pair(a,p[:2])
+        paired = l and r and PX<=r[0]-l[0]<=1.9*PX and abs(l[1]-r[1])<=.24*PX
+        if paired:
+            tx,ty = r if s else l
+            if _outboard(s,x,tx) or abs(x-tx)>9 or not -6<=y-ty<=10: return
+        else:
+            if color<20 or light<2000: return
+            for f in off:
+                c,L,R,e = f.car()
+                dx = (x+12.5-c)*(2*s-1)
+                lens = l if s else r
+                aligned = lens and abs(2*c-25-lens[0]-x)<5 and abs(lens[1]-y)<7
+                if not 12<=dx<=(R if s else L) or e>10 and not aligned: return
+        strong = (paired and net>=220 and color>=25 and light>=3000 and dy>=65 and du<=-22
+                  and (delta>=24 or peak>=60) and abs(x-tx)<=6 and abs(y-ty)<=5 and change(other[...,0])<=12
+                  and np.ptp([f.pk[1-s] for f in off+on])<=35
+                  and np.ptp(top(stop[...,2],8))<=15 and np.ptp(top(other[...,2],8))<=15)
+        if screen(on,s,None,False,bool(strong),point_xy=(X+12,Y+9)): return
+        return x,y,strong
+
 class PulseTrain:
     """Three compact amber crests and two intervening returns to baseline."""
     def __init__(self):
@@ -1200,6 +1412,7 @@ class CarDetector:
         self.adj = Adjacent()
         self.cycles = RedCycles()
         self.train = PulseTrain()
+        self.edges = FlashEdges()
         self.lock,self.rhythm = LockIn(),Rhythm()
         self.repeat,self.history = CoreRepeat(),[]
     def step(self,t,P,Lamp,d,others=None):
@@ -1231,7 +1444,7 @@ class CarDetector:
         confirm = self.cycles.step(f,event or extra,self.mute)
         event = event or extra or confirm
         train = self.train.step(f,event,self.mute) if not self.large else None
-        return event or train
+        return event or train or (None if self.large else self.edges.step(self.train.buf))
     def primary(self,t,P,Lamp,d):
         t,h = float(t),self.h
         if h and not 0<t-h[-1].t<=.30+1e-9:
