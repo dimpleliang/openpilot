@@ -28,7 +28,7 @@ from collections import deque
 
 import numpy as np
 
-VERSION = 11   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
+VERSION = 12   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
               #    controls picked at random, association by lowest cost with predicted distance
               # 3: no speed limit, a control every 60 s, 16 GB
               # 4: turn signals by ars510_turn.py (rhythm of the lamp, routed by the radar's class) instead of the picture classifier
@@ -42,6 +42,7 @@ VERSION = 11   # 2: 2x2 mean instead of every second pixel, switch-over with hys
               # 9: detector revision 22 (a signal flashing while the brake lamps are lit); nothing else changed
               # 10: detector revision 23; nothing else changed
               # 11: detector revision 25; nothing else changed
+              # 12: no lower distance limit for cars and scooters (TURN_RANGE, SCOOTER_RANGE, BUFFER_D); detector unchanged
 LAMP_DIR = os.environ.get("LAMP_DIR", "/data/media/0/lampcap")
 OBJECTS = "/dev/shm/ars510_objects.json"      # written by selfdrive/car/ars_observer.py: [time, [[d, y], ...]]
 TOTAL_LIMIT_MB = 16000       # about 1,600 full episodes
@@ -54,7 +55,7 @@ CAR_HEIGHT_M = 0.9           # crop centre above the road
 MIN_V = 0.                   # no speed limit (version 3): town traffic and scooters are wanted as well
 ZONE = (1.2, 3.4)            # distance from my path of a neighbouring-lane car [m]
 D_RANGE = (8., 60.)          # where an event counts
-BUFFER_D = (5., 95.)         # where pictures are kept: a car that closes in was further away seconds before
+BUFFER_D = (0., 95.)         # where pictures are kept. No lower limit since 2026-12-22 (see TURN_RANGE)
 KEEP_S = 4.0                 # pictures kept per car
 POST_S = 0.5                 # pictures after the event
 CROSS_IN = 1.3               # the car is on my path
@@ -77,8 +78,11 @@ FPS_LIMIT = 21
 # geometry on four, all buses with a real signal (looked at by eye), and adds nothing elsewhere.
 TURN_FILE = "/dev/shm/ars510_turn.json"
 CLASS_FILE = "/dev/shm/ars510_classes.json"   # [time, [[d, y, class, width, speed over ground], ...]]
-TURN_RANGE = (6., 95.)             # cars; on the recordings 6 of the 8 known signals beyond 60 m are found with 95 m, 3 with 80 m
-SCOOTER_RANGE = (5., 40.)
+TURN_RANGE = (0., 95.)             # cars. Upper: on the recordings 6 of the 8 known signals beyond 60 m are found with 95 m, 3 with 80 m.
+                                   # Lower: none since 2026-12-22 (owner's decision). It was 6 m, and a car waiting in front at a light is
+                                   # 4-6 m away by the radar, so it was never watched. What limits it now is only whether the 2.8 m box
+                                   # fits in the picture (about 3.4 m); nearer than 6 m the detector has not been validated on recordings.
+SCOOTER_RANGE = (0., 40.)          # no lower limit either (2026-12-22)
 TURN_BUDGET_MS = 30.               # mean time per camera picture the detection may take (a picture comes every 50 ms); above it fewer
                                    # vehicles are watched, the nearest ones, and more again when there is room (measured on the device,
                                    # little cores: about 9 ms per near vehicle with ars510_patch version 2, 24 ms with version 1)
