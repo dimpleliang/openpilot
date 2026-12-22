@@ -28,7 +28,7 @@ from collections import deque
 
 import numpy as np
 
-VERSION = 12   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
+VERSION = 13   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
               #    controls picked at random, association by lowest cost with predicted distance
               # 3: no speed limit, a control every 60 s, 16 GB
               # 4: turn signals by ars510_turn.py (rhythm of the lamp, routed by the radar's class) instead of the picture classifier
@@ -43,6 +43,7 @@ VERSION = 12   # 2: 2x2 mean instead of every second pixel, switch-over with hys
               # 10: detector revision 23; nothing else changed
               # 11: detector revision 25; nothing else changed
               # 12: no lower distance limit for cars and scooters (TURN_RANGE, SCOOTER_RANGE, BUFFER_D); detector unchanged
+              # 13: vehicles nearer than 5 m are taken from the radar's class list (the observer's list starts at 5 m)
 LAMP_DIR = os.environ.get("LAMP_DIR", "/data/media/0/lampcap")
 OBJECTS = "/dev/shm/ars510_objects.json"      # written by selfdrive/car/ars_observer.py: [time, [[d, y], ...]]
 TOTAL_LIMIT_MB = 16000       # about 1,600 full episodes
@@ -76,6 +77,7 @@ FPS_LIMIT = 21
 # treated as a car, and the car detector itself stays silent on things that do not show a car's rear.
 # Large vehicles use the detector's 'large' geometry: on the 311 recorded lorry and bus tracks it differs from the car
 # geometry on four, all buses with a real signal (looked at by eye), and adds nothing elsewhere.
+NEAR_FROM_CLASSES = True               # see on_points
 TURN_FILE = "/dev/shm/ars510_turn.json"
 CLASS_FILE = "/dev/shm/ars510_classes.json"   # [time, [[d, y, class, width, speed over ground], ...]]
 TURN_RANGE = (0., 95.)             # cars. Upper: on the recordings 6 of the 8 known signals beyond 60 m are found with 95 m, 3 with 80 m.
@@ -201,6 +203,13 @@ class Collector:
   def on_points(self, t: float, points):
     """points: [[d, y], ...] radar convention (y left positive), as the observer writes them for the screen."""
     self.points, self.t_points = [(float(p[0]), float(p[1])) for p in points], t
+    # Version 13: the observer's list starts at 5 m (it is the list of the screen's markers), and a car waiting in front at a
+    # light is often 4-5 m away. Vehicles nearer than that come from the radar's class list instead (cars, large vehicles
+    # and two-wheelers only, within the picture's width), in front of the observer's points, nearest first.
+    if NEAR_FROM_CLASSES and abs(t - self.t_classes) < 0.5:
+      near = sorted((float(d), float(y)) for d, y, cls, width, speed in self.classes if 0.5 < d < 5. and abs(y) <= 3. and cls in (2, 3, 6))
+      if near:
+        self.points = near[:3] + self.points
     # the same car from one list to the next: all pairs inside the gates, cheapest first (not nearest object first),
     # against where each car should be by now
     pairs = []
