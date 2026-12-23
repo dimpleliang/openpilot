@@ -27,6 +27,69 @@ ARROW_DARK = (0, 40, 12, 240)
 FLASH_HZ, FLASH_ON = 2.0, 0.65     # shown 65 % of each half second
 
 
+# Speed number: red while the car is braking (the driver's pedal, or openpilot asking for a clear deceleration)
+BRAKE_RED = (255, 64, 48, 255)
+BRAKE_ON, BRAKE_OFF = -0.5, -0.25  # m/s2 asked for by openpilot: red from the first value on, white again above the second
+_brake = [False]
+_speed_hook = [False, 0]           # installed, attempts
+
+
+def braking(sm) -> bool:
+  """True while the brake pedal is pressed or openpilot's own speed control asks for BRAKE_ON or stronger."""
+  try:
+    if sm['carState'].brakePressed:
+      return True
+    cc = sm['carControl']
+    accel = float(cc.actuators.accel) if cc.longActive else 0.
+    _brake[0] = accel <= (BRAKE_OFF if _brake[0] else BRAKE_ON)
+    return _brake[0]
+  except Exception:
+    _brake[0] = False
+    return False
+
+
+class _Red:
+  """The stock colour table with WHITE replaced; everything else is passed through."""
+  def __init__(self, base, red):
+    self._base, self.WHITE = base, red
+
+  def __getattr__(self, name):
+    return getattr(self._base, name)
+
+
+def install_speed_colour() -> bool:
+  """Wrap the stock HUD's speed drawing so that the number is red while braking. Needs no patch: the stock function is
+  called unchanged, only its colour table is swapped for that one call. Any surprise leaves the stock drawing as it is."""
+  if _speed_hook[0] or _speed_hook[1] >= 5:
+    return _speed_hook[0]
+  _speed_hook[1] += 1
+  try:
+    from openpilot.selfdrive.ui.onroad import hud_renderer as H
+    from openpilot.selfdrive.ui.ui_state import ui_state
+    stock = H.HudRenderer._draw_current_speed
+    if getattr(stock, 'ars510', False):
+      _speed_hook[0] = True
+      return True
+    red = _Red(H.COLORS, H.rl.Color(*BRAKE_RED))
+
+    def _draw_current_speed(self, rect):
+      if not braking(ui_state.sm):
+        return stock(self, rect)
+      keep = H.COLORS
+      H.COLORS = red
+      try:
+        return stock(self, rect)
+      finally:
+        H.COLORS = keep
+
+    _draw_current_speed.ars510 = True
+    H.HudRenderer._draw_current_speed = _draw_current_speed
+    _speed_hook[0] = True
+  except Exception:
+    pass
+  return _speed_hook[0]
+
+
 def cutin_points() -> list:
   """[[dRel, yRel], ...] in radar convention (left positive); empty when the prediction is off or its data is stale."""
   try:
@@ -45,6 +108,8 @@ def marker_size(own_lane: bool) -> tuple:
 
 def draw_cutin_marks(renderer, rect, rl):
   """Called by ModelRenderer._draw_radar_objects, inside its own error handling, after the usual markers."""
+  if not _speed_hook[0]:
+    install_speed_colour()
   try:
     draw_turn_icons(renderer, rect, rl)
   except Exception:
@@ -122,3 +187,6 @@ def draw_turn_icons(renderer, rect, rl, now=None):
       rl.draw_line_ex(rl.Vector2(tip, cy), rl.Vector2(neck, cy + k), 5, green)
     for start, end in zip(v, v[1:] + v[:1]):
       rl.draw_line_ex(start, end, 5, dark)
+
+
+install_speed_colour()             # at import; tried again from draw_cutin_marks if the HUD was not importable yet
