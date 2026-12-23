@@ -28,7 +28,7 @@ from collections import deque
 
 import numpy as np
 
-VERSION = 13   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
+VERSION = 14   # 2: 2x2 mean instead of every second pixel, switch-over with hysteresis, signed path offset, frame number,
               #    controls picked at random, association by lowest cost with predicted distance
               # 3: no speed limit, a control every 60 s, 16 GB
               # 4: turn signals by ars510_turn.py (rhythm of the lamp, routed by the radar's class) instead of the picture classifier
@@ -78,6 +78,18 @@ FPS_LIMIT = 21
 # Large vehicles use the detector's 'large' geometry: on the 311 recorded lorry and bus tracks it differs from the car
 # geometry on four, all buses with a real signal (looked at by eye), and adds nothing elsewhere.
 NEAR_FROM_CLASSES = True               # see on_points
+# Version 14: every vehicle the picture can show is to be judged, so two more sources join the observer's list (see on_points)
+MODEL_LEAD = True                      # the driving model's lead car, when no radar object is at its place
+MODEL_LEAD_PROB = 0.5
+MODEL_LEAD_GATE = (4.0, 0.15, 1.5)     # m along (at least; and this share of the distance: the model's range is rough) / across:
+                                       # a radar point this near the model's lead is the same car
+MOVING_OBJECTS = True                  # radar objects of any class that keep moving along the road with me
+MOVING_MIN_V = 2.0                     # m/s over ground, my direction (oncoming traffic shows its front, not its lamps)
+MOVING_SUSTAIN_S = 1.0                 # ... for this long
+MOVING_GATE = (6.0, 1.3)               # m along / across: nearer than this to a listed point it is that vehicle (the radar often
+                                       # reports a second object on the same car or lorry; a second arrow on it would be wrong)
+EXTRA_POINTS = 4                       # at most this many added per source
+EXTRA_SLEW = (3.0, 0.5)                # m/s along / across: how fast a car's place may move towards such a point
 TURN_FILE = "/dev/shm/ars510_turn.json"
 CLASS_FILE = "/dev/shm/ars510_classes.json"   # [time, [[d, y, class, width, speed over ground], ...]]
 TURN_RANGE = (0., 95.)             # cars. Upper: on the recordings 6 of the 8 known signals beyond 60 m are found with 95 m, 3 with 80 m.
@@ -183,6 +195,8 @@ class Collector:
     self.detect_turn = False            # run the turn-signal detection (display only)
     self.turn = None                    # (ars510_turn, ars510_patch), loaded on first use; False after a failure
     self.classes, self.t_classes = [], -1e9
+    self.lead = None                    # the driving model's lead car: (time, d, y, probability), radar convention
+    self.moving: list = []              # radar objects moving my way: [d, y, time, rate of d, first seen moving]
     self.look_ms = 0.                   # mean time per camera picture spent on the detection
     self.turn_cars = min(TURN_CARS, 2)   # starts low and grows while the time per picture allows
     self.adapt_t, self.pause_until = 0., 0.
@@ -194,6 +208,33 @@ class Collector:
     self.v = float(v_ego)
     if blinker:
       self.blinker_t = t
+
+  def on_lead(self, t: float, x: float, y_right: float, prob: float):
+    """The driving model's lead car: x ahead of the camera, y to the right (the model's convention)."""
+    self.lead = (t, float(x) - RADAR_TO_CAMERA, -float(y_right), float(prob))
+
+  def extra_points(self, t: float) -> list:
+    """Vehicles the observer's list does not hold: the model's lead without a radar point, and radar objects of any class
+    that have been moving my way for MOVING_SUSTAIN_S. Returned behind the listed points, so those keep their priority."""
+    out = []
+    near = lambda d, y, gate, pts: any(abs(d - q[0]) < gate[0] and abs(y - q[1]) < gate[1] for q in pts)
+    if MOVING_OBJECTS and abs(t - self.t_classes) < 0.5:
+      seen = []
+      for d, y, cls, width, speed in self.classes:
+        if speed < MOVING_MIN_V or not (0.5 < d <= BUFFER_D[1]) or abs(y) > 9. or (cls == 4 and speed <= 5.6):
+          continue
+        old = next((m for m in self.moving if abs(m[0] + m[3] * (t - m[2]) - d) < GATE_D and abs(m[1] - y) < GATE_Y), None)
+        seen.append([float(d), float(y), t, float(speed) - self.v, old[4] if old else t])
+      self.moving = seen
+      for d, y, _, _, since in sorted(seen):
+        if t - since >= MOVING_SUSTAIN_S and not near(d, y, MOVING_GATE, self.points) and not near(d, y, MOVING_GATE, out) and len(out) < EXTRA_POINTS:
+          out.append((d, y))
+    lead = self.lead
+    if MODEL_LEAD and lead and t - lead[0] < 0.3 and lead[3] >= MODEL_LEAD_PROB and 0.5 < lead[1] <= BUFFER_D[1]:
+      gate = (max(MODEL_LEAD_GATE[0], MODEL_LEAD_GATE[1] * lead[1]), MODEL_LEAD_GATE[2])
+      if not near(lead[1], lead[2], gate, self.points) and not near(lead[1], lead[2], gate, out):
+        out.append((lead[1], lead[2]))
+    return out
 
   def on_model(self, t: float, px, py):
     px = np.asarray(px, dtype=float)
@@ -210,6 +251,8 @@ class Collector:
       near = sorted((float(d), float(y)) for d, y, cls, width, speed in self.classes if 0.5 < d < 5. and abs(y) <= 3. and cls in (2, 3, 6))
       if near:
         self.points = near[:3] + self.points
+    listed = len(self.points)
+    self.points = self.points + self.extra_points(t)
     # the same car from one list to the next: all pairs inside the gates, cheapest first (not nearest object first),
     # against where each car should be by now
     pairs = []
@@ -225,6 +268,11 @@ class Collector:
       used_p.add(i); used_c.add(id(c))
       d, y = self.points[i]
       dt = t - c.t
+      if i >= listed:
+        # a point from the model or the moving-object list takes over a car the radar list has just dropped: the two do not
+        # agree to the decimetre, and a jump of the crop would look like a flash. Move over slowly instead.
+        d = c.d + float(np.clip(d - c.d, -EXTRA_SLEW[0] * dt, EXTRA_SLEW[0] * dt)) if 0 < dt < 0.5 else d
+        y = c.y + float(np.clip(y - c.y, -EXTRA_SLEW[1] * dt, EXTRA_SLEW[1] * dt)) if 0 < dt < 0.5 else y
       if 0.02 < dt < 0.5:
         c.vd += 0.3 * ((d - c.d) / dt - c.vd)
       c.t, c.d, c.y = t, d, y
@@ -542,6 +590,11 @@ def run(params, log, make_client, make_submaster, get_option, camera_config, clo
     if sm.updated["modelV2"]:
       pos = sm["modelV2"].position
       collector.on_model(sm.logMonoTime["modelV2"] * 1e-9, list(pos.x), list(pos.y))
+      try:
+        lead = sm["modelV2"].leadsV3[0]
+        collector.on_lead(sm.logMonoTime["modelV2"] * 1e-9, lead.x[0], lead.y[0], lead.prob)
+      except (AttributeError, IndexError, TypeError):
+        pass                           # no lead output in this model version: the radar sources remain
     got = read_points()
     if got is not None and got[0] != collector.t_points:
       collector.on_points(got[0], got[1])
